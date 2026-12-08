@@ -130,43 +130,70 @@ jobs:
           echo "KSU_TAG=${KSU_TAG}" >> $GITHUB_ENV
 
       # ================================================================
-      # 6. Generate ksu_hook.h untuk BakaSU
+      # 6. Generate ksu_hook.h dari source BakaSU
       # ================================================================
-      - name: "Generate ksu_hook.h untuk BakaSU"
+      - name: "Generate ksu_hook.h from BakaSU source"
         run: |
           cd ${{ env.KERNEL_DIR }}
-          mkdir -p include/linux
-          cat > include/linux/ksu_hook.h <<'EOF'
-          /* Auto-generated ksu_hook.h for BakaSU (tanpa input hook - SUSFS inline handle) */
-          #ifndef __KSU_HOOK_H
-          #define __KSU_HOOK_H
-
-          #include <linux/types.h>
-          #include <linux/fs.h>
-          #include <linux/stat.h>
-          #include <linux/uidgid.h>
-
-          struct filename;
-
-          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
-          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
-          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
-          extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
-          #endif
-
-          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
-          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);
-
-          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
-          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
-
-          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
-
-          extern bool ksu_init_rc_hook;
-          extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
-
-          #endif /* __KSU_HOOK_H */
-          EOF
+          if [ -f KernelSU/kernel/tools/inline_hook_check.mk ]; then
+            echo "== Isi inline_hook_check.mk BakaSU =="
+            cat KernelSU/kernel/tools/inline_hook_check.mk
+          fi
+          python3 <<'PYEOF'
+          import re
+          from pathlib import Path
+          ksu_dirs = ['KernelSU', 'BakaSU', 'drivers/kernelsu']
+          ksu_dir = next((d for d in ksu_dirs if Path(d).exists()), None)
+          if not ksu_dir:
+              exit(1)
+          signatures = {}
+          for pattern in ['*.c', '*.h']:
+              for f in Path(ksu_dir).rglob(pattern):
+                  try:
+                      text = f.read_text(errors='replace')
+                  except Exception:
+                      continue
+                  for m in re.finditer(
+                      r'\b(?:int|void)\s+(ksu_handle_\w+)\s*\(([^)]*)\)\s*[;{]',
+                      text, re.MULTILINE
+                  ):
+                      name = m.group(1)
+                      params = m.group(2).strip()
+                      rettype = 'int' if m.group(0).strip().startswith('int') else 'void'
+                      if name == 'ksu_handle_stat':
+                          if 'const char __user' in params:
+                              signatures[name] = (rettype, params)
+                          elif name not in signatures:
+                              signatures[name] = (rettype, params)
+                      else:
+                          if name not in signatures or '{' in text[m.end()-1:m.end()]:
+                              signatures[name] = (rettype, params)
+          wajib_hooks = {
+              'ksu_handle_execveat', 'ksu_handle_faccessat',
+              'ksu_handle_stat', 'ksu_handle_sys_read',
+              'ksu_handle_setresuid', 'ksu_handle_sys_reboot',
+              'ksu_handle_input_handle_event',
+          }
+          header = [
+              '/* Auto-generated ksu_hook.h for BakaSU */',
+              '#ifndef __KSU_HOOK_H',
+              '#define __KSU_HOOK_H',
+              '#include <linux/types.h>',
+              '#include <linux/uidgid.h>',
+              'struct file;',
+              'struct filename;',
+              '',
+          ]
+          for name in sorted(wajib_hooks):
+              if name in signatures:
+                  rettype, params = signatures[name]
+                  header.append(f'extern {rettype} {name}({params});')
+          header.append('#endif')
+          out = Path('include/linux/ksu_hook.h')
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text('\n'.join(header))
+          print('\n'.join(header))
+          PYEOF
 
       # ================================================================
       # 7. Apply SUSFS 2.4.0 patch
@@ -548,116 +575,123 @@ jobs:
           CFILE
 
       # ================================================================
-      # 11. BakaSU: SELinux Un-static & Manual Hooks (tanpa input!)
+      # 11. BakaSU: SELinux Un-static & Inject 7 SuSFS Inline Hooks
       # ================================================================
-      - name: "Apply BakaSU SELinux Un-static & Manual Hooks"
+      - name: "Apply BakaSU SELinux Un-static & 7 SuSFS Inline Hooks"
         run: |
           cd ${{ env.KERNEL_DIR }}
-
-          # Bagian A: Un-static simbol SELinux (sama seperti sebelumnya)
+          # Bagian A: Un-static simbol SELinux untuk BakaSU
           python3 <<'PYEOF'
           from pathlib import Path
-          def unstatic(fp, old, new):
-              p = Path(fp)
+
+          def unstatic(file_path, old_str, new_str):
+              p = Path(file_path)
               if p.exists():
-                  c = p.read_text()
-                  if old in c:
-                      p.write_text(c.replace(old, new))
-          unstatic("security/selinux/selinuxfs.c", "static ssize_t (*write_op[])", "ssize_t (*write_op[])")
-          unstatic("security/selinux/selinuxfs.c", "static const struct file_operations sel_handle_status_ops", "const struct file_operations sel_handle_status_ops")
-          unstatic("security/selinux/selinuxfs.c", "static DEFINE_MUTEX(sel_mutex);", "DEFINE_MUTEX(sel_mutex);")
-          unstatic("security/selinux/ss/status.c", "static struct page *selinux_status_page;", "struct page *selinux_status_page;")
-          unstatic("security/selinux/ss/status.c", "static DEFINE_MUTEX(selinux_status_lock);", "DEFINE_MUTEX(selinux_status_lock);")
-          unstatic("security/selinux/ss/services.c", "static void security_dump_masked_av(", "void security_dump_masked_av(")
-          unstatic("security/selinux/ss/services.c", "static void context_struct_compute_av(", "void context_struct_compute_av(")
-          unstatic("security/selinux/ss/services.c", "static u32 latest_granting;", "u32 latest_granting;")
-          unstatic("security/selinux/ss/services.c", "static DEFINE_RWLOCK(policy_rwlock);", "DEFINE_RWLOCK(policy_rwlock);")
-          unstatic("security/selinux/hooks.c", "static int inode_doinit_with_dentry(", "int inode_doinit_with_dentry(")
-          unstatic("security/selinux/hooks.c", "static int selinux_inode_setxattr(", "int selinux_inode_setxattr(")
+                  content = p.read_text()
+                  if old_str in content:
+                      p.write_text(content.replace(old_str, new_str))
+                      print(f"[OK] Un-static di {file_path}: {old_str.strip()} -> {new_str.strip()}")
+
+          unstatic("security/selinux/selinuxfs.c",
+                   "static ssize_t (*write_op[])(struct file *, char *, size_t) =",
+                   "ssize_t (*write_op[])(struct file *, char *, size_t) =")
+          unstatic("security/selinux/selinuxfs.c",
+                   "static const struct file_operations sel_handle_status_ops =",
+                   "const struct file_operations sel_handle_status_ops =")
+          unstatic("security/selinux/selinuxfs.c",
+                   "static DEFINE_MUTEX(sel_mutex);",
+                   "DEFINE_MUTEX(sel_mutex);")
+          unstatic("security/selinux/ss/status.c",
+                   "static struct page *selinux_status_page;",
+                   "struct page *selinux_status_page;")
+          unstatic("security/selinux/ss/status.c",
+                   "static DEFINE_MUTEX(selinux_status_lock);",
+                   "DEFINE_MUTEX(selinux_status_lock);")
+          unstatic("security/selinux/ss/services.c",
+                   "static void security_dump_masked_av(",
+                   "void security_dump_masked_av(")
+          unstatic("security/selinux/ss/services.c",
+                   "static void context_struct_compute_av(",
+                   "void context_struct_compute_av(")
+          unstatic("security/selinux/ss/services.c",
+                   "static u32 latest_granting;",
+                   "u32 latest_granting;")
+          unstatic("security/selinux/ss/services.c",
+                   "static DEFINE_RWLOCK(policy_rwlock);",
+                   "DEFINE_RWLOCK(policy_rwlock);")
+          unstatic("security/selinux/hooks.c",
+                   "static int inode_doinit_with_dentry(",
+                   "int inode_doinit_with_dentry(")
+          unstatic("security/selinux/hooks.c",
+                   "static int selinux_inode_setxattr(",
+                   "int selinux_inode_setxattr(")
           PYEOF
 
-          # Bagian B: Injeksi SEMUA manual hook kecuali input
-          python3 <<'PYEOF'
-          import re
-          from pathlib import Path
+          # Bagian B: Inject 7 Hook Wajib (SuSFS Inline Hook Mode)
+          inject_hook() {
+            local file="$1"
+            local func_pat="$2"
+            local hook_line="$3"
+            [ -f "$file" ] || return 1
+            awk -v pat="$func_pat" -v hook="$hook_line" '
+              $0 ~ pat { in_func=1 }
+              in_func && /^\{/ && !done {
+                print
+                print "\t/* BakaSU hook */"
+                print "\t" hook
+                done=1; in_func=0; next
+              }
+              { print }
+            ' "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+          }
+          add_include() {
+            local file="$1"
+            [ -f "$file" ] || return
+            if ! grep -q "linux/ksu_hook.h" "$file"; then
+              sed -i '0,/^#include/s||#include <linux/ksu_hook.h>\n&|' "$file"
+            fi
+          }
 
-          def add_header(fp):
-              p = Path(fp)
-              if p.exists():
-                  t = p.read_text()
-                  if "#include <linux/ksu_hook.h>" not in t:
-                      p.write_text("#include <linux/ksu_hook.h>\n" + t)
+          add_include fs/exec.c
+          if ! grep -q "ksu_handle_execveat" fs/exec.c; then
+            inject_hook fs/exec.c "static int do_execveat_common" "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);"
+            if ! grep -q "ksu_handle_execveat" fs/exec.c; then
+              inject_hook fs/exec.c "int do_execveat_common" "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);"
+            fi
+          fi
 
-          def inject(fp, pattern, hook_code, desc):
-              p = Path(fp)
-              if not p.exists(): return
-              t = p.read_text()
-              if hook_code.split('(')[0] in t:
-                  print(f"[SKIP] {desc} sudah ada")
-                  return
-              new_t, n = re.subn(pattern, r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n' + hook_code + '\n#endif', t, count=1)
-              if n > 0:
-                  p.write_text(new_t)
-                  print(f"[OK] {desc}")
-              else:
-                  print(f"[WARN] Pattern tidak cocok untuk {desc} di {fp}")
+          add_include fs/open.c
+          if ! grep -q "ksu_handle_faccessat" fs/open.c; then
+            inject_hook fs/open.c "SYSCALL_DEFINE3.faccessat" "ksu_handle_faccessat(&dfd, &filename, &mode, NULL);"
+          fi
 
-          # 1. execveat + post_execveat
-          add_header("fs/exec.c")
-          inject("fs/exec.c",
-                 r'(int\s+do_execveat_common\s*\([^)]*\)\s*\{)',
-                 '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);',
-                 "ksu_handle_execveat")
-          inject("fs/exec.c",
-                 r'(out_ret:\s*\n)',
-                 '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);',
-                 "ksu_handle_post_execveat")
+          add_include fs/stat.c
+          if ! grep -q "ksu_handle_stat" fs/stat.c; then
+            inject_hook fs/stat.c "SYSCALL_DEFINE4.newfstatat" "ksu_handle_stat(&dfd, &filename, &flag);"
+          fi
 
-          # 2. faccessat
-          add_header("fs/open.c")
-          inject("fs/open.c",
-                 r'(SYSCALL_DEFINE3\s*\(\s*faccessat[^)]*\)\s*\{)',
-                 '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);',
-                 "ksu_handle_faccessat")
+          add_include fs/read_write.c
+          if ! grep -q "ksu_handle_sys_read" fs/read_write.c; then
+            inject_hook fs/read_write.c "SYSCALL_DEFINE3.read" "ksu_handle_sys_read(fd, &buf, &count);"
+          fi
 
-          # 3. stat (newfstatat)
-          add_header("fs/stat.c")
-          inject("fs/stat.c",
-                 r'(SYSCALL_DEFINE4\s*\(\s*newfstatat[^)]*\)\s*\{)',
-                 '\tksu_handle_stat(&dfd, &filename, &flag);',
-                 "ksu_handle_stat (newfstatat)")
+          add_include kernel/sys.c
+          if ! grep -q "ksu_handle_setresuid" kernel/sys.c; then
+            inject_hook kernel/sys.c "SYSCALL_DEFINE3.setresuid" "ksu_handle_setresuid(ruid, euid, suid);"
+          fi
 
-          # 4. setresuid  <-- INI YANG TADI HILANG
-          add_header("kernel/sys.c")
-          inject("kernel/sys.c",
-                 r'(SYSCALL_DEFINE3\s*\(\s*setresuid[^)]*\)\s*\{)',
-                 '\t(void)ksu_handle_setresuid(ruid, euid, suid);',
-                 "ksu_handle_setresuid")
+          add_include kernel/reboot.c
+          if [ -f kernel/reboot.c ] && ! grep -q "ksu_handle_sys_reboot" kernel/reboot.c; then
+            inject_hook kernel/reboot.c "SYSCALL_DEFINE4.reboot" "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);"
+          fi
 
-          # 5. sys_reboot
-          add_header("kernel/reboot.c")
-          inject("kernel/reboot.c",
-                 r'(SYSCALL_DEFINE4\s*\(\s*reboot[^)]*\)\s*\{)',
-                 '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);',
-                 "ksu_handle_sys_reboot")
-
-          # 6. sys_read (via ksu_init_rc_hook)  <-- TAMBAHKAN INI JUGA
-          add_header("fs/read_write.c")
-          inject("fs/read_write.c",
-                 r'(SYSCALL_DEFINE3\s*\(\s*read[^)]*\)\s*\{)',
-                 '\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);',
-                 "ksu_handle_sys_read")
-
-          # PASTIKAN input.c BERSIH dari ksu_input_hook (jaga-jaga kalau patch SUSFS nyuntik)
-          p = Path("drivers/input/input.c")
-          if p.exists():
-              t = p.read_text()
-              if 'ksu_input_hook' in t or 'ksu_handle_input_handle_event' in t:
-                  t = re.sub(r'#ifdef CONFIG_KSU_MANUAL_HOOK\s*\n(?:[^\n]*\n)*?\s*#endif\s*\n', '', t)
-                  t = '\n'.join(l for l in t.split('\n') if 'ksu_input_hook' not in l and 'ksu_handle_input_handle_event' not in l)
-                  p.write_text(t)
-                  print("[OK] input.c dibersihkan dari hook input")
-          PYEOF
+          add_include drivers/input/input.c
+          if ! grep -q "ksu_handle_input_handle_event" drivers/input/input.c; then
+            inject_hook drivers/input/input.c "void input_handle_event" "ksu_handle_input_handle_event(&type, &code, &value);"
+            if ! grep -q "ksu_handle_input_handle_event" drivers/input/input.c; then
+              inject_hook drivers/input/input.c "static void input_handle_event" "ksu_handle_input_handle_event(&type, &code, &value);"
+            fi
+          fi
 
       # ================================================================
       # 12. Setup defconfig (BakaSU + SUSFS 2.4.0)
@@ -788,7 +822,7 @@ jobs:
             VN=$(grep -oP -- "-- (?:BakaSU|ReSukiSU|KernelSU) version name:\s*\K[^\s]+" build.log | head -1)
             [ -n "$VN" ] && KSU_VERSION_NAME="$VN"
 
-            SM=$(grep -oP -- "-- Supported (?:Unofficial )?Manager:\s*\K.+" build.log | head -1)
+            SM=$(grep -oP -- "-- Supported (?:Unofficial )?Managers?:\s*\K.+" build.log | head -1)
             [ -n "$SM" ] && KSU_SUPPORTED_MGR="$SM"
 
             KV=$(grep -oP -- "-- KERNEL_VERSION:\s*\K[0-9.]+" build.log | head -1)
