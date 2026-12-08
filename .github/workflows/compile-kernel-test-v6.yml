@@ -28,7 +28,7 @@ env:
   KBUILD_BUILD_USER: "Nerf."
   KBUILD_BUILD_HOST: "OldlineSSS"
   CLANG_VERSION: clang-r487747c
-  CLANG_URL: "https://github.com/tan2ardiansyah/compiler-nub/releases/download/clang-toolchain/clang-r487747c.tar.gz"
+  CLANG_URL: "https://github.com/Nerfonly/compiler-release/releases/download/clang-toolchain/clang-r487747c.tar.gz"
   BAKASU_REPO: https://github.com/Baka-SU/BakaSU
 
 jobs:
