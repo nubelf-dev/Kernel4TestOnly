@@ -548,122 +548,115 @@ jobs:
           CFILE
 
       # ================================================================
-      # 11. BakaSU: Export SELinux Static Symbols & Inject Manual Hooks
+      # 11. BakaSU: SELinux Un-static & Manual Hooks (tanpa input!)
       # ================================================================
       - name: "Apply BakaSU SELinux Un-static & Manual Hooks"
         run: |
           cd ${{ env.KERNEL_DIR }}
-          # Bagian A: Un-static simbol SELinux sesuai manual BakaSU
+
+          # Bagian A: Un-static simbol SELinux (sama seperti sebelumnya)
           python3 <<'PYEOF'
           from pathlib import Path
-
-          def unstatic(file_path, old_str, new_str):
-              p = Path(file_path)
+          def unstatic(fp, old, new):
+              p = Path(fp)
               if p.exists():
-                  content = p.read_text()
-                  if old_str in content:
-                      p.write_text(content.replace(old_str, new_str))
-                      print(f"[OK] Un-static di {file_path}: {old_str.strip()} -> {new_str.strip()}")
-
-          # security/selinux/selinuxfs.c
-          unstatic("security/selinux/selinuxfs.c",
-                   "static ssize_t (*write_op[])(struct file *, char *, size_t) =",
-                   "ssize_t (*write_op[])(struct file *, char *, size_t) =")
-          unstatic("security/selinux/selinuxfs.c",
-                   "static const struct file_operations sel_handle_status_ops =",
-                   "const struct file_operations sel_handle_status_ops =")
-          unstatic("security/selinux/selinuxfs.c",
-                   "static DEFINE_MUTEX(sel_mutex);",
-                   "DEFINE_MUTEX(sel_mutex);")
-
-          # security/selinux/ss/status.c
-          unstatic("security/selinux/ss/status.c",
-                   "static struct page *selinux_status_page;",
-                   "struct page *selinux_status_page;")
-          unstatic("security/selinux/ss/status.c",
-                   "static DEFINE_MUTEX(selinux_status_lock);",
-                   "DEFINE_MUTEX(selinux_status_lock);")
-
-          # security/selinux/ss/services.c
-          unstatic("security/selinux/ss/services.c",
-                   "static void security_dump_masked_av(",
-                   "void security_dump_masked_av(")
-          unstatic("security/selinux/ss/services.c",
-                   "static void context_struct_compute_av(",
-                   "void context_struct_compute_av(")
-          unstatic("security/selinux/ss/services.c",
-                   "static u32 latest_granting;",
-                   "u32 latest_granting;")
-          unstatic("security/selinux/ss/services.c",
-                   "static DEFINE_RWLOCK(policy_rwlock);",
-                   "DEFINE_RWLOCK(policy_rwlock);")
-
-          # security/selinux/hooks.c
-          unstatic("security/selinux/hooks.c",
-                   "static int inode_doinit_with_dentry(",
-                   "int inode_doinit_with_dentry(")
-          unstatic("security/selinux/hooks.c",
-                   "static int selinux_inode_setxattr(",
-                   "int selinux_inode_setxattr(")
+                  c = p.read_text()
+                  if old in c:
+                      p.write_text(c.replace(old, new))
+          unstatic("security/selinux/selinuxfs.c", "static ssize_t (*write_op[])", "ssize_t (*write_op[])")
+          unstatic("security/selinux/selinuxfs.c", "static const struct file_operations sel_handle_status_ops", "const struct file_operations sel_handle_status_ops")
+          unstatic("security/selinux/selinuxfs.c", "static DEFINE_MUTEX(sel_mutex);", "DEFINE_MUTEX(sel_mutex);")
+          unstatic("security/selinux/ss/status.c", "static struct page *selinux_status_page;", "struct page *selinux_status_page;")
+          unstatic("security/selinux/ss/status.c", "static DEFINE_MUTEX(selinux_status_lock);", "DEFINE_MUTEX(selinux_status_lock);")
+          unstatic("security/selinux/ss/services.c", "static void security_dump_masked_av(", "void security_dump_masked_av(")
+          unstatic("security/selinux/ss/services.c", "static void context_struct_compute_av(", "void context_struct_compute_av(")
+          unstatic("security/selinux/ss/services.c", "static u32 latest_granting;", "u32 latest_granting;")
+          unstatic("security/selinux/ss/services.c", "static DEFINE_RWLOCK(policy_rwlock);", "DEFINE_RWLOCK(policy_rwlock);")
+          unstatic("security/selinux/hooks.c", "static int inode_doinit_with_dentry(", "int inode_doinit_with_dentry(")
+          unstatic("security/selinux/hooks.c", "static int selinux_inode_setxattr(", "int selinux_inode_setxattr(")
           PYEOF
 
-          # Bagian B: Injeksi Manual Hooks BakaSU
+          # Bagian B: Injeksi SEMUA manual hook kecuali input
           python3 <<'PYEOF'
           import re
           from pathlib import Path
 
-          def add_header(file_path):
-              p = Path(file_path)
+          def add_header(fp):
+              p = Path(fp)
+              if p.exists():
+                  t = p.read_text()
+                  if "#include <linux/ksu_hook.h>" not in t:
+                      p.write_text("#include <linux/ksu_hook.h>\n" + t)
+
+          def inject(fp, pattern, hook_code, desc):
+              p = Path(fp)
               if not p.exists(): return
               t = p.read_text()
-              if "#include <linux/ksu_hook.h>" not in t:
-                  p.write_text("#include <linux/ksu_hook.h>\n" + t)
+              if hook_code.split('(')[0] in t:
+                  print(f"[SKIP] {desc} sudah ada")
+                  return
+              new_t, n = re.subn(pattern, r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n' + hook_code + '\n#endif', t, count=1)
+              if n > 0:
+                  p.write_text(new_t)
+                  print(f"[OK] {desc}")
+              else:
+                  print(f"[WARN] Pattern tidak cocok untuk {desc} di {fp}")
 
-          # 1. fs/exec.c (execveat & post_execveat)
+          # 1. execveat + post_execveat
           add_header("fs/exec.c")
-          exec_p = Path("fs/exec.c")
-          if exec_p.exists():
-              t = exec_p.read_text()
-              if "ksu_handle_execveat" not in t:
-                  pat = re.compile(r'(int\s+do_execveat_common\s*\([^)]*\)\s*\{)')
-                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif', t)
-              if "ksu_handle_post_execveat" not in t:
-                  pat = re.compile(r'(out_ret:\s*\n)')
-                  t = pat.sub(r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', t)
-              exec_p.write_text(t)
+          inject("fs/exec.c",
+                 r'(int\s+do_execveat_common\s*\([^)]*\)\s*\{)',
+                 '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);',
+                 "ksu_handle_execveat")
+          inject("fs/exec.c",
+                 r'(out_ret:\s*\n)',
+                 '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);',
+                 "ksu_handle_post_execveat")
 
-          # 2. fs/open.c (faccessat)
+          # 2. faccessat
           add_header("fs/open.c")
-          open_p = Path("fs/open.c")
-          if open_p.exists():
-              t = open_p.read_text()
-              if "ksu_handle_faccessat" not in t:
-                  pat = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat[\s\S]*?\{)')
-                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif', t)
-                  open_p.write_text(t)
+          inject("fs/open.c",
+                 r'(SYSCALL_DEFINE3\s*\(\s*faccessat[^)]*\)\s*\{)',
+                 '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);',
+                 "ksu_handle_faccessat")
 
-          # 3. fs/stat.c (stat & newfstat_ret)
+          # 3. stat (newfstatat)
           add_header("fs/stat.c")
-          stat_p = Path("fs/stat.c")
-          if stat_p.exists():
-              t = stat_p.read_text()
-              if "ksu_handle_stat" not in t:
-                  pat = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat[\s\S]*?\{)')
-                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif', t)
-              if "ksu_handle_newfstat_ret" not in t:
-                  pat = re.compile(r'(SYSCALL_DEFINE2\s*\(\s*newfstat[\s\S]*?)(return error;\s*\n\})')
-                  t = pat.sub(r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n\t\2', t)
-              stat_p.write_text(t)
+          inject("fs/stat.c",
+                 r'(SYSCALL_DEFINE4\s*\(\s*newfstatat[^)]*\)\s*\{)',
+                 '\tksu_handle_stat(&dfd, &filename, &flag);',
+                 "ksu_handle_stat (newfstatat)")
 
-          # 4. kernel/reboot.c (sys_reboot)
+          # 4. setresuid  <-- INI YANG TADI HILANG
+          add_header("kernel/sys.c")
+          inject("kernel/sys.c",
+                 r'(SYSCALL_DEFINE3\s*\(\s*setresuid[^)]*\)\s*\{)',
+                 '\t(void)ksu_handle_setresuid(ruid, euid, suid);',
+                 "ksu_handle_setresuid")
+
+          # 5. sys_reboot
           add_header("kernel/reboot.c")
-          reb_p = Path("kernel/reboot.c")
-          if reb_p.exists():
-              t = reb_p.read_text()
-              if "ksu_handle_sys_reboot" not in t:
-                  pat = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*reboot[\s\S]*?\{)')
-                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif', t)
-                  reb_p.write_text(t)
+          inject("kernel/reboot.c",
+                 r'(SYSCALL_DEFINE4\s*\(\s*reboot[^)]*\)\s*\{)',
+                 '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);',
+                 "ksu_handle_sys_reboot")
+
+          # 6. sys_read (via ksu_init_rc_hook)  <-- TAMBAHKAN INI JUGA
+          add_header("fs/read_write.c")
+          inject("fs/read_write.c",
+                 r'(SYSCALL_DEFINE3\s*\(\s*read[^)]*\)\s*\{)',
+                 '\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);',
+                 "ksu_handle_sys_read")
+
+          # PASTIKAN input.c BERSIH dari ksu_input_hook (jaga-jaga kalau patch SUSFS nyuntik)
+          p = Path("drivers/input/input.c")
+          if p.exists():
+              t = p.read_text()
+              if 'ksu_input_hook' in t or 'ksu_handle_input_handle_event' in t:
+                  t = re.sub(r'#ifdef CONFIG_KSU_MANUAL_HOOK\s*\n(?:[^\n]*\n)*?\s*#endif\s*\n', '', t)
+                  t = '\n'.join(l for l in t.split('\n') if 'ksu_input_hook' not in l and 'ksu_handle_input_handle_event' not in l)
+                  p.write_text(t)
+                  print("[OK] input.c dibersihkan dari hook input")
           PYEOF
 
       # ================================================================
