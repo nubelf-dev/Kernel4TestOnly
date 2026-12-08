@@ -1,0 +1,934 @@
+name: Compile Kernel V5 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: 'Nama Build (untuk artifact & flashable ZIP)'
+        required: true
+        default: 'BOS-A13-F1-BakaSU-SUSFS-2.4.0'
+      kernel_string:
+        description: 'kernel.string yang muncul di anykernel.sh'
+        required: false
+        default: 'BaikalOS A13 Beryllium BakaSU + SUSFS Kernel | Linux version 4.9.337-perf (Nerf.@OldlineSSS)'
+      bakasu_branch:
+        description: "BakaSU branch / tag"
+        required: false
+        default: "main"
+      susfs_patch_url:
+        description: "URL patch SUSFS 2.4.0 untuk kernel 4.9"
+        required: false
+        default: "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/mainline/Patches/Patch/susfs_patch_to_4.9.patch"
+
+env:
+  KERNEL_REPO: https://github.com/baikalos/android_kernel_xiaomi_sdm845
+  KERNEL_BRANCH: "13.0"
+  KERNEL_DIR: android_kernel_xiaomi_sdm845
+  DEFCONFIG_NAME: bos13_defconfig
+  KBUILD_BUILD_USER: "Nerf."
+  KBUILD_BUILD_HOST: "OldlineSSS"
+  CLANG_VERSION: clang-r487747c
+  CLANG_URL: "https://github.com/Nerfonly/compiler-release/releases/download/clang-toolchain/clang-r487747c.tar.gz"
+  BAKASU_REPO: https://github.com/Baka-SU/BakaSU
+
+jobs:
+  build:
+    name: ${{ github.event.inputs.zip_name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      # ================================================================
+      # 1. Checkout & Cache setup
+      # ================================================================
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-kernel-${{ github.sha }}
+          restore-keys: |
+            ccache-kernel-
+
+      # ================================================================
+      # 2. Install dependencies
+      # ================================================================
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex \
+            git gnupg gperf libelf-dev lz4 libncurses-dev \
+            libssl-dev libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python-is-python3 cpio kmod \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \
+            binutils-arm-linux-gnueabi \
+            ca-certificates lld llvm jq
+          ccache --max-size=5G
+
+      # ================================================================
+      # 3. Cache & Download Clang toolchain
+      # ================================================================
+      - name: Cache Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: toolchain/clang
+          key: clang-${{ env.CLANG_VERSION }}-v1
+
+      - name: "Download Clang if cache miss"
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchain/clang
+          curl -fsSL -L "${{ env.CLANG_URL }}" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C toolchain/clang
+          rm -f clang.tar.gz
+
+      # ================================================================
+      # 4. Clone kernel source
+      # ================================================================
+      - name: Clone BaikalOS kernel source
+        run: |
+          git clone --depth=1 -b ${{ env.KERNEL_BRANCH }} \
+            ${{ env.KERNEL_REPO }} ${{ env.KERNEL_DIR }}
+          cd ${{ env.KERNEL_DIR }}
+          KERNEL_COMMIT=$(git rev-parse HEAD)
+          echo "KERNEL_COMMIT=${KERNEL_COMMIT}" >> $GITHUB_ENV
+
+      # ================================================================
+      # 5. Integrate BakaSU
+      # ================================================================
+      - name: Integrate BakaSU
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ github.event.inputs.bakasu_branch || 'main' }}/kernel/setup.sh" | bash
+          
+          KSU_TARGET_DIR=""
+          for d in KernelSU BakaSU drivers/kernelsu; do
+            if [ -d "$d" ]; then
+              KSU_TARGET_DIR="$d"
+              break
+            fi
+          done
+
+          if [ -n "$KSU_TARGET_DIR" ]; then
+            cd "$KSU_TARGET_DIR"
+            KSU_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+            KSU_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "main")
+          else
+            KSU_COMMIT="unknown"
+            KSU_TAG="main"
+          fi
+          echo "KSU_COMMIT=${KSU_COMMIT}" >> $GITHUB_ENV
+          echo "KSU_TAG=${KSU_TAG}" >> $GITHUB_ENV
+
+      # ================================================================
+      # 6. Generate ksu_hook.h untuk BakaSU
+      # ================================================================
+      - name: "Generate ksu_hook.h untuk BakaSU"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          mkdir -p include/linux
+          cat > include/linux/ksu_hook.h <<'EOF'
+          /* Auto-generated ksu_hook.h for BakaSU (tanpa input hook - SUSFS inline handle) */
+          #ifndef __KSU_HOOK_H
+          #define __KSU_HOOK_H
+
+          #include <linux/types.h>
+          #include <linux/fs.h>
+          #include <linux/stat.h>
+          #include <linux/uidgid.h>
+
+          struct filename;
+
+          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+          extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
+          #endif
+
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);
+
+          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
+          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+
+          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+
+          extern bool ksu_init_rc_hook;
+          extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
+
+          #endif /* __KSU_HOOK_H */
+          EOF
+
+      # ================================================================
+      # 7. Apply SUSFS 2.4.0 patch
+      # ================================================================
+      - name: Apply SUSFS patch
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          curl -fsSL "${{ github.event.inputs.susfs_patch_url }}" -o susfs.patch
+          git apply --reject --whitespace=fix susfs.patch || true
+
+      # ================================================================
+      # 8. Manual fix SUSFS hunks & External Declarations
+      # ================================================================
+      - name: "Manual fix SUSFS hunks (2.4.0 Compatibility)"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          # STEP 1: Auto-generate include/linux/susfs_extern.h
+          python3 <<'PYEOF'
+          import re
+          from pathlib import Path
+          import glob
+
+          source_files = []
+          for pattern in ["fs/susfs.c", "fs/susfs_*.c",
+                          "include/linux/susfs.h", "include/linux/susfs_def.h"]:
+              for f in glob.glob(pattern):
+                  source_files.append(Path(f))
+          for pattern in ["KernelSU/kernel/*.c", "KernelSU/kernel/*.h",
+                          "KernelSU/kernel/**/*.c", "KernelSU/kernel/**/*.h",
+                          "BakaSU/kernel/*.c", "BakaSU/kernel/*.h"]:
+              for f in glob.glob(pattern, recursive=True):
+                  source_files.append(Path(f))
+          for pattern in ["fs/open.c", "fs/exec.c", "fs/read_write.c", "fs/stat.c",
+                          "fs/namespace.c", "kernel/sys.c"]:
+              p = Path(pattern)
+              if p.exists():
+                  source_files.append(p)
+
+          static_keys_true = set()
+          static_keys_false = set()
+          srcu_structs = set()
+          funcs = {}
+
+          FUNC_DEF_PATTERN = re.compile(
+              r'^(?!\s*//|\s*\*|\s*/\*)'
+              r'(?:__\w+\s+)?(?:inline\s+)?'
+              r'((?:struct\s+\w+|bool|void|int|long|size_t|ssize_t|unsigned(?:\s+\w+)?)\s*\**\s*)'
+              r'(susfs_\w+)\s*\(([^)]*)\)\s*\{',
+              re.MULTILINE
+          )
+          FUNC_PROTO_PATTERN = re.compile(
+              r'^(?!\s*//|\s*\*|\s*/\*)'
+              r'(?:extern\s+)?'
+              r'((?:struct\s+\w+|bool|void|int|long|size_t|ssize_t|unsigned(?:\s+\w+)?)\s*\**\s*)'
+              r'(susfs_\w+)\s*\(([^)]*)\)\s*;',
+              re.MULTILINE
+          )
+
+          for f in source_files:
+              try:
+                  text = f.read_text(errors='replace')
+              except Exception:
+                  continue
+              for name in re.findall(r'DEFINE_STATIC_KEY_TRUE\s*\(\s*(\w+)\s*\)', text):
+                  static_keys_true.add(name)
+              for name in re.findall(r'DEFINE_STATIC_KEY_FALSE\s*\(\s*(\w+)\s*\)', text):
+                  static_keys_false.add(name)
+              for name in re.findall(r'DEFINE_SRCU\s*\(\s*(\w+)\s*\)', text):
+                  srcu_structs.add(name)
+
+              for m in FUNC_DEF_PATTERN.finditer(text):
+                  rettype = re.sub(r'\s+', ' ', m.group(1).strip())
+                  name = m.group(2)
+                  params = m.group(3).strip()
+                  start = max(0, m.start() - 100)
+                  preamble = text[start:m.start()]
+                  last_newline = preamble.rfind('\n')
+                  same_line = preamble[last_newline:] if last_newline >= 0 else preamble
+                  if re.search(r'\bstatic\b', same_line):
+                      continue
+                  funcs[name] = (rettype, params)
+
+              for m in FUNC_PROTO_PATTERN.finditer(text):
+                  rettype = re.sub(r'\s+', ' ', m.group(1).strip())
+                  name = m.group(2)
+                  params = m.group(3).strip()
+                  if name not in funcs:
+                      funcs[name] = (rettype, params)
+
+          header = [
+              '/* Auto-generated SUSFS extern header */',
+              '#ifndef __SUSFS_EXTERN_H',
+              '#define __SUSFS_EXTERN_H',
+              '#include <linux/types.h>',
+              '#include <linux/jump_label.h>',
+              '#include <linux/srcu.h>',
+              '/* Forward declarations */',
+              'struct inode;', 'struct kstat;', 'struct path;', 'struct dentry;',
+              'struct file;', 'struct filename;', 'struct vfsmount;',
+              'struct super_block;', 'struct mount;', 'struct seq_file;',
+              'struct task_struct;', 'struct vm_area_struct;', 'struct mm_struct;',
+              'struct pt_regs;', 'struct linux_binprm;', 'struct new_utsname;',
+              'struct srcu_struct;',
+              '',
+              '/* Static keys */',
+          ]
+          for name in sorted(static_keys_true):
+              header.append(f'extern struct static_key_true {name};')
+          for name in sorted(static_keys_false):
+              header.append(f'extern struct static_key_false {name};')
+          if srcu_structs:
+              header.append('')
+              header.append('/* SRCU structs */')
+              for name in sorted(srcu_structs):
+                  header.append(f'extern struct srcu_struct {name};')
+          header.append('')
+          header.append('/* Functions */')
+          for name in sorted(funcs.keys()):
+              rettype, params = funcs[name]
+              header.append(f'extern {rettype} {name}({params});')
+          header.append('')
+          header.append('#endif')
+          Path("include/linux/susfs_extern.h").write_text('\n'.join(header))
+          print(f"[OK] Generated susfs_extern.h: {len(funcs)} functions, {len(static_keys_false)} static keys")
+          PYEOF
+
+          # STEP 2: Fix proc_namespace.c include
+          if [ -f fs/proc_namespace.c ] && ! grep -q "susfs_def.h" fs/proc_namespace.c; then
+            sed -i '/#include "pnode.h"/a\
+          #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\
+          #include <linux/susfs_def.h>\
+          #endif' fs/proc_namespace.c || true
+          fi
+
+          # STEP 3: Fix fs/stat.c sus_kstat hunk (SESUAI SUSFS 2.4.0: 3 PARAMETER)
+          if [ -f fs/stat.c ] && ! grep -q "susfs_is_current_app_uid" fs/stat.c; then
+            python3 <<'PYEOF'
+          import re
+          from pathlib import Path
+
+          p = Path("fs/stat.c")
+          text = p.read_text()
+
+          # Pola pencarian vfs_getattr_nosec
+          pattern = re.compile(
+              r'(int\s+vfs_getattr_nosec\s*\([^)]*\)\s*\{[\s\S]*?)(if\s*\(inode->i_op->getattr\)\s*\n[\t ]*return\s+inode->i_op->getattr\([^;]*\);)',
+              re.MULTILINE
+          )
+
+          m = pattern.search(text)
+          if m:
+              orig_call = m.group(2)
+              # Periksa apakah getattr menerima 3 argumen (mnt, dentry, stat) atau 4 argumen (path, stat, request_mask, query_flags)
+              call_args = "path->mnt, path->dentry, stat" if "path->mnt" in orig_call else "path, stat, request_mask, query_flags"
+              
+              replacement = f"""#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \tu32 sus_result_mask = 0;
+          \tif (susfs_is_current_app_uid()) {{
+          \t\tbool is_fuse = false;
+          \t\tif (susfs_is_inode_sus_kstat(inode, &is_fuse)) {{
+          \t\t\tsus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;
+          \t\t}}
+          \t}}
+          #endif
+          \tif (inode->i_op->getattr)
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          \t{{
+          \t\tint err = inode->i_op->getattr({call_args});
+          \t\tif (!err && sus_result_mask)
+          \t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);
+          \t\treturn err;
+          \t}}
+          #else
+          \t\treturn inode->i_op->getattr({call_args});
+          #endif"""
+
+              text = text[:m.start(2)] + replacement + text[m.end(2):]
+              
+              # Tambahkan spoof pada generic_fillattr
+              gen_pattern = re.compile(r'(generic_fillattr\s*\([^)]*\);)')
+              text = gen_pattern.sub(
+                  r'\1\n#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\tif (sus_result_mask)\n\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, sus_result_mask);\n#endif',
+                  text, count=1
+              )
+              p.write_text(text)
+              print("[OK] Replaced vfs_getattr_nosec with SUSFS 2.4.0 logic")
+          PYEOF
+          fi
+
+          # STEP 4: Bersihkan manual extern SUSFS yang redundant
+          python3 <<'PYEOF'
+          from pathlib import Path
+          import re
+          files_to_clean = [
+              "fs/stat.c", "fs/proc_namespace.c", "fs/proc/task_mmu.c",
+              "fs/proc/cmdline.c", "fs/open.c", "fs/read_write.c",
+              "fs/namespace.c", "fs/exec.c", "kernel/sys.c",
+              "kernel/reboot.c", "drivers/input/input.c",
+          ]
+          for filepath in files_to_clean:
+              p = Path(filepath)
+              if not p.exists():
+                  continue
+              text = p.read_text()
+              original = text
+              text = re.sub(
+                  r'\n#ifdef CONFIG_KSU_SUSFS[^\n]*\n'
+                  r'(?:extern [^\n]*susfs_[^\n]*\n)+'
+                  r'#endif\n', '\n', text)
+              lines = text.split('\n')
+              cleaned = []
+              for line in lines:
+                  stripped = line.strip()
+                  if (stripped.startswith('extern ') and 'susfs_' in stripped and stripped.endswith(';')):
+                      continue
+                  cleaned.append(line)
+              text = '\n'.join(cleaned)
+              if text != original:
+                  p.write_text(text)
+          PYEOF
+
+          # STEP 5: Inject SUSFS headers ke semua file kernel terkait
+          python3 <<'PYEOF'
+          from pathlib import Path
+          susfs_files = [
+              "fs/open.c", "fs/stat.c", "fs/proc_namespace.c",
+              "fs/proc/task_mmu.c", "fs/proc/cmdline.c",
+              "fs/read_write.c", "fs/namespace.c",
+              "fs/exec.c", "kernel/sys.c", "kernel/reboot.c",
+              "drivers/input/input.c",
+          ]
+          required_includes = [
+              '#include <linux/jump_label.h>',
+              '#include <linux/susfs.h>',
+              '#include <linux/susfs_def.h>',
+              '#include <linux/susfs_extern.h>',
+          ]
+          for filepath in susfs_files:
+              p = Path(filepath)
+              if not p.exists():
+                  continue
+              text = p.read_text()
+              lines = text.split('\n')
+              missing = [inc for inc in required_includes if inc.split('<')[1].split('>')[0] not in text]
+              if not missing:
+                  continue
+              insert_idx = -1
+              for i, line in enumerate(lines):
+                  if line.strip().startswith('#include'):
+                      insert_idx = i
+                      break
+              if insert_idx != -1:
+                  lines[insert_idx:insert_idx] = missing
+                  p.write_text('\n'.join(lines))
+          PYEOF
+          
+          # STEP 6: HAPUS ksu_input_hook dari drivers/input/input.c (incompatible dgn SUSFS inline hook)
+          python3 <<'PYEOF'
+          from pathlib import Path
+          import re
+          p = Path("drivers/input/input.c")
+          if p.exists():
+              t = p.read_text()
+              orig = t
+              # Hapus blok extern deklarasi
+              t = re.sub(
+                  r'#ifdef CONFIG_KSU_MANUAL_HOOK\s*\n'
+                  r'(?:\s*extern[^\n]*\n)+'
+                  r'\s*#endif\s*\n', '', t)
+              # Hapus blok pemanggilan hook
+              t = re.sub(
+                  r'#ifdef CONFIG_KSU_MANUAL_HOOK\s*\n'
+                  r'\s*if\s*\(\s*unlikely\s*\(\s*ksu_input_hook\s*\)\s*\)\s*\n'
+                  r'\s*ksu_handle_input_handle_event\s*\([^)]*\)\s*;\s*\n'
+                  r'\s*#endif\s*\n', '', t)
+              # Hapus sisa baris yang mengandung ksu_input_hook / ksu_handle_input_handle_event
+              t = '\n'.join(l for l in t.split('\n')
+                            if 'ksu_input_hook' not in l
+                            and 'ksu_handle_input_handle_event' not in l)
+              if t != orig:
+                  p.write_text(t)
+                  print("[OK] ksu_input_hook dibersihkan dari drivers/input/input.c")
+              else:
+                  print("[INFO] Tidak ada ksu_input_hook di input.c")
+          PYEOF
+
+      # ================================================================
+      # 9. Cleanup reject files
+      # ================================================================
+      - name: Cleanup remaining reject files
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          REMAINING=$(find . -name "*.rej" 2>/dev/null)
+          if [ -n "$REMAINING" ]; then
+            for rej in $REMAINING; do
+              TARGET_FILE="${rej%.rej}"
+              patch --fuzz=3 "$TARGET_FILE" < "$rej" || true
+              rm -f "$rej"
+            done
+          fi
+          find . -name "*.orig" -delete 2>/dev/null || true
+
+      # ================================================================
+      # 10. REBUILD fs/proc/cmdline.c (SUSFS 2.4.0 + BaikalOS Flag Spoof)
+      # ================================================================
+      - name: "Fix fs/proc/cmdline.c REBUILD"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          FILE="fs/proc/cmdline.c"
+          [ ! -f "$FILE" ] && exit 0
+          rm -f "${FILE}.rej" "${FILE}.orig"
+          cat > "$FILE" <<'CFILE'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/jump_label.h>
+          #include <linux/susfs.h>
+          #include <linux/susfs_def.h>
+          #include <linux/susfs_extern.h>
+          #include <linux/fs.h>
+          #include <linux/init.h>
+          #include <linux/proc_fs.h>
+          #include <linux/seq_file.h>
+          #include <asm/setup.h>
+
+          static char new_command_line[COMMAND_LINE_SIZE];
+
+          static int cmdline_proc_show(struct seq_file *m, void *v)
+          {
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+          		susfs_spoof_cmdline_or_bootconfig(m);
+          		seq_putc(m, '\n');
+          		return 0;
+          	}
+          #endif
+          	seq_puts(m, new_command_line);
+          	seq_putc(m, '\n');
+          	return 0;
+          }
+
+          static int cmdline_proc_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, cmdline_proc_show, NULL);
+          }
+
+          static const struct file_operations cmdline_proc_fops = {
+          	.open		= cmdline_proc_open,
+          	.read		= seq_read,
+          	.llseek		= seq_lseek,
+          	.release	= single_release,
+          };
+
+          static void patch_flag(char *cmd, const char *flag, const char *val)
+          {
+          	size_t flag_len, val_len;
+          	char *start, *end;
+
+          	start = strstr(cmd, flag);
+          	if (!start)
+          		return;
+
+          	flag_len = strlen(flag);
+          	val_len = strlen(val);
+          	end = start + flag_len + strcspn(start + flag_len, " ");
+
+          	memmove(start + flag_len + val_len, end, strlen(end) + 1);
+          	memcpy(start + flag_len, val, val_len);
+          }
+
+          static int __init proc_cmdline_init(void)
+          {
+          	strcpy(new_command_line, saved_command_line);
+          	patch_flag(new_command_line, "androidboot.verifiedbootstate=",
+          		"green androidboot.vbmeta.digest=8c36e88b4b331f29ed15d3f12e39f776b8e011b2db1228d313ee9ac15549d7c4 androidboot.vbmeta.hash_alg=sha256 androidboot.vbmeta.size=4096 androidboot.vbmeta.avb_version=1.1");
+          	patch_flag(new_command_line, "buildvariant=", "user");
+          	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+          	return 0;
+          }
+          fs_initcall(proc_cmdline_init);
+          CFILE
+
+      # ================================================================
+      # 11. BakaSU: Export SELinux Static Symbols & Inject Manual Hooks
+      # ================================================================
+      - name: "Apply BakaSU SELinux Un-static & Manual Hooks"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          # Bagian A: Un-static simbol SELinux sesuai manual BakaSU
+          python3 <<'PYEOF'
+          from pathlib import Path
+
+          def unstatic(file_path, old_str, new_str):
+              p = Path(file_path)
+              if p.exists():
+                  content = p.read_text()
+                  if old_str in content:
+                      p.write_text(content.replace(old_str, new_str))
+                      print(f"[OK] Un-static di {file_path}: {old_str.strip()} -> {new_str.strip()}")
+
+          # security/selinux/selinuxfs.c
+          unstatic("security/selinux/selinuxfs.c",
+                   "static ssize_t (*write_op[])(struct file *, char *, size_t) =",
+                   "ssize_t (*write_op[])(struct file *, char *, size_t) =")
+          unstatic("security/selinux/selinuxfs.c",
+                   "static const struct file_operations sel_handle_status_ops =",
+                   "const struct file_operations sel_handle_status_ops =")
+          unstatic("security/selinux/selinuxfs.c",
+                   "static DEFINE_MUTEX(sel_mutex);",
+                   "DEFINE_MUTEX(sel_mutex);")
+
+          # security/selinux/ss/status.c
+          unstatic("security/selinux/ss/status.c",
+                   "static struct page *selinux_status_page;",
+                   "struct page *selinux_status_page;")
+          unstatic("security/selinux/ss/status.c",
+                   "static DEFINE_MUTEX(selinux_status_lock);",
+                   "DEFINE_MUTEX(selinux_status_lock);")
+
+          # security/selinux/ss/services.c
+          unstatic("security/selinux/ss/services.c",
+                   "static void security_dump_masked_av(",
+                   "void security_dump_masked_av(")
+          unstatic("security/selinux/ss/services.c",
+                   "static void context_struct_compute_av(",
+                   "void context_struct_compute_av(")
+          unstatic("security/selinux/ss/services.c",
+                   "static u32 latest_granting;",
+                   "u32 latest_granting;")
+          unstatic("security/selinux/ss/services.c",
+                   "static DEFINE_RWLOCK(policy_rwlock);",
+                   "DEFINE_RWLOCK(policy_rwlock);")
+
+          # security/selinux/hooks.c
+          unstatic("security/selinux/hooks.c",
+                   "static int inode_doinit_with_dentry(",
+                   "int inode_doinit_with_dentry(")
+          unstatic("security/selinux/hooks.c",
+                   "static int selinux_inode_setxattr(",
+                   "int selinux_inode_setxattr(")
+          PYEOF
+
+          # Bagian B: Injeksi Manual Hooks BakaSU
+          python3 <<'PYEOF'
+          import re
+          from pathlib import Path
+
+          def add_header(file_path):
+              p = Path(file_path)
+              if not p.exists(): return
+              t = p.read_text()
+              if "#include <linux/ksu_hook.h>" not in t:
+                  p.write_text("#include <linux/ksu_hook.h>\n" + t)
+
+          # 1. fs/exec.c (execveat & post_execveat)
+          add_header("fs/exec.c")
+          exec_p = Path("fs/exec.c")
+          if exec_p.exists():
+              t = exec_p.read_text()
+              if "ksu_handle_execveat" not in t:
+                  pat = re.compile(r'(int\s+do_execveat_common\s*\([^)]*\)\s*\{)')
+                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif', t)
+              if "ksu_handle_post_execveat" not in t:
+                  pat = re.compile(r'(out_ret:\s*\n)')
+                  t = pat.sub(r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', t)
+              exec_p.write_text(t)
+
+          # 2. fs/open.c (faccessat)
+          add_header("fs/open.c")
+          open_p = Path("fs/open.c")
+          if open_p.exists():
+              t = open_p.read_text()
+              if "ksu_handle_faccessat" not in t:
+                  pat = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat[\s\S]*?\{)')
+                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif', t)
+                  open_p.write_text(t)
+
+          # 3. fs/stat.c (stat & newfstat_ret)
+          add_header("fs/stat.c")
+          stat_p = Path("fs/stat.c")
+          if stat_p.exists():
+              t = stat_p.read_text()
+              if "ksu_handle_stat" not in t:
+                  pat = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat[\s\S]*?\{)')
+                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif', t)
+              if "ksu_handle_newfstat_ret" not in t:
+                  pat = re.compile(r'(SYSCALL_DEFINE2\s*\(\s*newfstat[\s\S]*?)(return error;\s*\n\})')
+                  t = pat.sub(r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n\t\2', t)
+              stat_p.write_text(t)
+
+          # 4. kernel/reboot.c (sys_reboot)
+          add_header("kernel/reboot.c")
+          reb_p = Path("kernel/reboot.c")
+          if reb_p.exists():
+              t = reb_p.read_text()
+              if "ksu_handle_sys_reboot" not in t:
+                  pat = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*reboot[\s\S]*?\{)')
+                  t = pat.sub(r'\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif', t)
+                  reb_p.write_text(t)
+          PYEOF
+
+      # ================================================================
+      # 12. Setup defconfig (BakaSU + SUSFS 2.4.0)
+      # ================================================================
+      - name: Setup defconfig
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          cp ../repo/extracted-config/${{ env.DEFCONFIG_NAME }} arch/arm64/configs/${{ env.DEFCONFIG_NAME }}
+          DEFCONFIG="arch/arm64/configs/${{ env.DEFCONFIG_NAME }}"
+
+          add_config() {
+            local key="$1"; local val="$2"
+            if grep -q "^${key}=" "$DEFCONFIG" || grep -q "^# ${key} is not set" "$DEFCONFIG"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$DEFCONFIG"
+              sed -i "s|^# ${key} is not set|${key}=${val}|" "$DEFCONFIG"
+            else
+              echo "${key}=${val}" >> "$DEFCONFIG"
+            fi
+          }
+
+          # BakaSU Configs
+          add_config "CONFIG_KSU" "y"
+          add_config "CONFIG_KSU_MANUAL_HOOK" "y"
+          add_config "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK" "y"
+          add_config "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK" "y"
+          add_config "CONFIG_KALLSYMS" "y"
+          add_config "CONFIG_KALLSYMS_ALL" "y"
+
+          # SUSFS 2.4.0 Configs
+          add_config "CONFIG_KSU_SUSFS" "y"
+          add_config "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT" "y"
+          add_config "CONFIG_KSU_SUSFS_SUS_PATH" "y"
+          add_config "CONFIG_KSU_SUSFS_SUS_MOUNT" "y"
+          add_config "CONFIG_KSU_SUSFS_SUS_KSTAT" "y"
+          add_config "CONFIG_KSU_SUSFS_SPOOF_UNAME" "y"
+          add_config "CONFIG_KSU_SUSFS_ENABLE_LOG" "y"
+          add_config "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS" "y"
+          add_config "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG" "y"
+          add_config "CONFIG_KSU_SUSFS_OPEN_REDIRECT" "y"
+          add_config "CONFIG_KSU_SUSFS_SUS_MAP" "y"
+          add_config "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER" "y"
+          add_config "CONFIG_KSU_SUSFS_ENABLE_AVC_LOG_SPOOFING" "y"
+
+      # ================================================================
+      # 13. Fix CLANG_PREFIX32
+      # ================================================================
+      - name: "Patch arch/arm64/Makefile fix CLANG_PREFIX32"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          MAIN_MK="arch/arm64/Makefile"
+          [ ! -f "$MAIN_MK" ] && exit 1
+          sed -i -E \
+            's@(CLANG_PREFIX32[[:space:]]*:=[[:space:]]*--prefix=\$\(GCC_TOOLCHAIN32_DIR\))[[:space:]]*$@\1$(notdir $(CROSS_COMPILE_ARM32))@' \
+            "$MAIN_MK"
+
+      # ================================================================
+      # 14. Skip broken DTB
+      # ================================================================
+      - name: "Skip broken DTB"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          DTS_MK="arch/arm64/boot/dts/qcom/Makefile"
+          [ ! -f "$DTS_MK" ] && exit 0
+          for dtb in "sdm845-v2-qvr-evt.dtb" "sdm845-v2-qvr-dvt.dtb" "sdm845-interposer-sdm670-mtp.dtb" "sdm845-interposer-sdm670-cdp.dtb"; do
+            sed -i "/$dtb/d" "$DTS_MK" || true
+          done
+
+      # ================================================================
+      # 15. BUILD KERNEL
+      # ================================================================
+      - name: Build kernel
+        run: |
+          CLANG_DIR="$GITHUB_WORKSPACE/toolchain/clang"
+          export PATH="${CLANG_DIR}/bin:${PATH}"
+          export ARCH=arm64 SUBARCH=arm64
+          export KBUILD_BUILD_USER="${{ env.KBUILD_BUILD_USER }}"
+          export KBUILD_BUILD_HOST="${{ env.KBUILD_BUILD_HOST }}"
+          export USE_CCACHE=1 CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          cd ${{ env.KERNEL_DIR }}
+          MAKE_ARGS=(
+            O=out ARCH=arm64 LLVM=1 LLVM_IAS=0
+            CC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+            READELF=llvm-readelf HOSTCC=clang HOSTCXX=clang++
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+          
+          # Defconfig
+          make -j$(nproc --all) "${MAKE_ARGS[@]}" ${{ env.DEFCONFIG_NAME }} 2>&1 | tee -a build.log
+          
+          # Compile
+          set +e
+          make -j$(nproc --all) "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          if [ ! -f out/arch/arm64/boot/Image.gz-dtb ]; then
+            echo "[FAIL] Image.gz-dtb not built (exit status: $BUILD_STATUS)"
+            echo "== Last errors from build.log =="
+            grep -nE 'error:|Error [0-9]+|fatal:' build.log | tail -30 || true
+            exit $BUILD_STATUS
+          fi
+          
+          KERNEL_VERSION_STRING=$(strings out/vmlinux | grep -m1 "Linux version" || echo "unknown")
+          echo "KERNEL_VERSION_STRING=${KERNEL_VERSION_STRING}" >> $GITHUB_ENV
+          echo "[OK] Kernel version: ${KERNEL_VERSION_STRING}"
+
+      # ================================================================
+      # 15b. Extract BakaSU + SUSFS build info
+      # ================================================================
+      - name: Extract BakaSU version info from build log
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          KSU_VERSION_CODE="unknown"
+          KSU_VERSION_NAME="unknown"
+          KSU_SUPPORTED_MGR="unknown"
+          KSU_KERNEL_VERSION="unknown"
+          KSU_KERNEL_TYPE="unknown"
+          KSU_HOOK_TYPE="unknown"
+          SUSFS_VERSION_STR="unknown"
+
+          if [ -f build.log ]; then
+            VC=$(grep -oP -- "-- (?:BakaSU|ReSukiSU|KernelSU) version code:\s*\K[0-9]+" build.log | head -1)
+            [ -n "$VC" ] && KSU_VERSION_CODE="$VC"
+
+            VN=$(grep -oP -- "-- (?:BakaSU|ReSukiSU|KernelSU) version name:\s*\K[^\s]+" build.log | head -1)
+            [ -n "$VN" ] && KSU_VERSION_NAME="$VN"
+
+            SM=$(grep -oP -- "-- Supported (?:Unofficial )?Manager:\s*\K.+" build.log | head -1)
+            [ -n "$SM" ] && KSU_SUPPORTED_MGR="$SM"
+
+            KV=$(grep -oP -- "-- KERNEL_VERSION:\s*\K[0-9.]+" build.log | head -1)
+            [ -n "$KV" ] && KSU_KERNEL_VERSION="$KV"
+
+            KT=$(grep -oP -- "-- KERNEL_TYPE:\s*\K[^\s]+" build.log | head -1)
+            [ -n "$KT" ] && KSU_KERNEL_TYPE="$KT"
+
+            HT=$(grep -oP -- "-- (?:BakaSU|ReSukiSU|KernelSU):\s*\Kusing[^\n]+" build.log | head -1)
+            [ -n "$HT" ] && KSU_HOOK_TYPE="$HT"
+
+            SV=$(grep -oP -- "-- SUSFS_VERSION:\s*\K[^\s]+" build.log | head -1)
+            [ -n "$SV" ] && SUSFS_VERSION_STR="$SV"
+          fi
+
+          echo "KSU_VERSION_CODE=${KSU_VERSION_CODE}" >> $GITHUB_ENV
+          echo "KSU_VERSION_NAME=${KSU_VERSION_NAME}" >> $GITHUB_ENV
+          echo "KSU_SUPPORTED_MGR=${KSU_SUPPORTED_MGR}" >> $GITHUB_ENV
+          echo "KSU_KERNEL_VERSION=${KSU_KERNEL_VERSION}" >> $GITHUB_ENV
+          echo "KSU_KERNEL_TYPE=${KSU_KERNEL_TYPE}" >> $GITHUB_ENV
+          echo "KSU_HOOK_TYPE=${KSU_HOOK_TYPE}" >> $GITHUB_ENV
+          echo "SUSFS_VERSION_STR=${SUSFS_VERSION_STR}" >> $GITHUB_ENV
+
+      # ================================================================
+      # 16. Package to Flashable ZIP (AnyKernel3)
+      # ================================================================
+      - name: Package to AnyKernel3 Flashable ZIP
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3-build
+          cd ak3-build
+          rm -rf .git .github modules patch ramdisk LICENSE README.md Image.gz-dtb 2>/dev/null || true
+          cp $GITHUB_WORKSPACE/${{ env.KERNEL_DIR }}/out/arch/arm64/boot/Image.gz-dtb .
+          
+          python3 <<'PYEOF'
+          import re, os
+          with open("anykernel.sh", "r") as f:
+              content = f.read()
+          kernel_string = os.environ.get("KERNEL_STRING_ENV", "BaikalOS BakaSU Kernel")
+          
+          new_properties = f"""properties() {{ '
+          kernel.string={kernel_string}
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=beryllium
+          device.name2=PocophoneF1
+          device.name3=PocoF1
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }} # end properties"""
+
+          content = re.sub(r"properties\(\)\s*\{.*?\}\s*#\s*end properties", new_properties, content, count=1, flags=re.DOTALL)
+          content = re.sub(r"# init\.rc\n.*?append_file fstab\.tuna \"usbdisk\" fstab;\n\n", "", content, flags=re.DOTALL)
+          content = content.replace("BLOCK=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;", "BLOCK=/dev/block/bootdevice/by-name/boot;")
+          
+          with open("anykernel.sh", "w") as f:
+              f.write(content)
+          PYEOF
+        env:
+          KERNEL_STRING_ENV: ${{ github.event.inputs.kernel_string }}
+
+      # ================================================================
+      # 17. Upload Artifacts
+      # ================================================================
+      - name: Get timestamp
+        id: timestamp
+        run: echo "datetime=$(TZ='Asia/Jakarta' date +'%d%m%Y-%H%M')" >> $GITHUB_OUTPUT
+
+      - name: Upload flashable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.zip_name }}-${{ steps.timestamp.outputs.datetime }}
+          path: ak3-build/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 9
+
+      - name: Upload raw Image.gz-dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.zip_name }}-image-${{ steps.timestamp.outputs.datetime }}
+          path: ${{ env.KERNEL_DIR }}/out/arch/arm64/boot/Image.gz-dtb
+          if-no-files-found: error
+          retention-days: 7
+
+      # ================================================================
+      # 18. Build summary
+      # ================================================================
+      - name: Build summary
+        if: always()
+        run: |
+          echo "## 🚀 BaikalOS Kernel Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📦 Build Info" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Name | \`${{ github.event.inputs.zip_name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Number | #${{ github.run_number }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Date | $(TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M WIB') |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🐧 Kernel Info" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Kernel Source | [baikalos/android_kernel_xiaomi_sdm845](${{ env.KERNEL_REPO }}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Kernel Branch | \`${{ env.KERNEL_BRANCH }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Kernel Commit | \`${KERNEL_COMMIT:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Kernel Version | \`${KERNEL_VERSION_STRING:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| KERNEL_TYPE | \`${KSU_KERNEL_TYPE:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Defconfig | \`${{ env.DEFCONFIG_NAME }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🔐 Root Solution: BakaSU" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Version Code | \`${KSU_VERSION_CODE:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Version Name | \`${KSU_VERSION_NAME:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Hook Type | \`${KSU_HOOK_TYPE:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Supported Managers | \`${KSU_SUPPORTED_MGR:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source | [BakaSU](${{ env.BAKASU_REPO }}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Branch/Tag | \`${{ github.event.inputs.bakasu_branch || 'main' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🛡️ SUSFS 2.4.0" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Version | \`${SUSFS_VERSION_STR:-unknown}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Features Enabled | Magic Mount, Sus Path/Mount/Kstat/Map, Spoof Uname/Cmdline, Open Redirect, Priority UID Filter, AVC Spoofing |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📥 Manager APK yang Kompatibel" >> $GITHUB_STEP_SUMMARY
+          echo "- **[BakaSU (Official)](https://github.com/Baka-SU/BakaSU/releases)** ⭐" >> $GITHUB_STEP_SUMMARY
+          echo "- **[SukiSU-Ultra](https://github.com/ShirkNeko/SukiSU-Ultra/releases)**" >> $GITHUB_STEP_SUMMARY
+          echo "- **[MKSU](https://github.com/5ec1cff/KernelSU/releases)**" >> $GITHUB_STEP_SUMMARY
+          echo "- **[RKSU (KernelSU-Next)](https://github.com/rifsxd/KernelSU-Next/releases)**" >> $GITHUB_STEP_SUMMARY
