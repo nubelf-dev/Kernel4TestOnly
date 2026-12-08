@@ -129,6 +129,36 @@ jobs:
           echo "KSU_COMMIT=${KSU_COMMIT}" >> $GITHUB_ENV
           echo "KSU_TAG=${KSU_TAG}" >> $GITHUB_ENV
 
+      - name: Dump BakaSU inline hook checker
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+
+          CHECKER=$(find . -path '*/KernelSU/kernel/tools/inline_hook_check.mk' | head -1)
+
+          if [ -n "$CHECKER" ]; then
+            echo "======================================================"
+            echo "  BakaSU inline_hook_check.mk"
+            echo "======================================================"
+            nl -ba "$CHECKER"
+
+            echo ""
+            echo "======================================================"
+            echo "  Semua hook yang disebut checker"
+            echo "======================================================"
+            grep -oE 'ksu_handle_[A-Za-z0-9_]+' "$CHECKER" | sort -u
+
+            echo ""
+            echo "======================================================"
+            echo "  Signature hook dari source BakaSU"
+            echo "======================================================"
+            for h in $(grep -oE 'ksu_handle_[A-Za-z0-9_]+' "$CHECKER" | sort -u); do
+              echo "--- $h ---"
+              grep -Rns -C 4 --include='*.c' --include='*.h' "$h" KernelSU | head -60 || true
+            done
+          else
+            echo "[WARN] inline_hook_check.mk tidak ditemukan"
+          fi      
+      
       # ================================================================
       # 6. Generate ksu_hook.h dari source BakaSU
       # ================================================================
@@ -173,6 +203,7 @@ jobs:
               'ksu_handle_stat', 'ksu_handle_sys_read',
               'ksu_handle_setresuid', 'ksu_handle_sys_reboot',
               'ksu_handle_input_handle_event',
+              'ksu_handle_vfs_fstat',
           }
           header = [
               '/* Auto-generated ksu_hook.h for BakaSU */',
@@ -627,7 +658,7 @@ jobs:
                    "int selinux_inode_setxattr(")
           PYEOF
 
-          # Bagian B: Inject 7 Hook Wajib (SuSFS Inline Hook Mode)
+          # Bagian B: Inject Hook Wajib (SuSFS Inline Hook Mode)
           inject_hook() {
             local file="$1"
             local func_pat="$2"
@@ -669,6 +700,13 @@ jobs:
           if ! grep -q "ksu_handle_stat" fs/stat.c; then
             inject_hook fs/stat.c "SYSCALL_DEFINE4.newfstatat" "ksu_handle_stat(&dfd, &filename, &flag);"
           fi
+          
+          if ! grep -q "ksu_handle_vfs_fstat" fs/stat.c; then
+            inject_hook fs/stat.c "int vfs_fstat" "ksu_handle_vfs_fstat(&fd, stat);"
+            if ! grep -q "ksu_handle_vfs_fstat" fs/stat.c; then
+              inject_hook fs/stat.c "vfs_fstat" "ksu_handle_vfs_fstat(&fd, stat);"
+            fi
+          fi
 
           add_include fs/read_write.c
           if ! grep -q "ksu_handle_sys_read" fs/read_write.c; then
@@ -692,6 +730,9 @@ jobs:
               inject_hook drivers/input/input.c "static void input_handle_event" "ksu_handle_input_handle_event(&type, &code, &value);"
             fi
           fi
+
+          echo "== Verifikasi hook terpasang =="
+          grep -n "ksu_handle_" fs/exec.c fs/open.c fs/stat.c fs/read_write.c kernel/sys.c kernel/reboot.c drivers/input/input.c 2>/dev/null | grep -v "^.*:#include" | grep -v "extern" || true
 
       # ================================================================
       # 12. Setup defconfig (BakaSU + SUSFS 2.4.0)
