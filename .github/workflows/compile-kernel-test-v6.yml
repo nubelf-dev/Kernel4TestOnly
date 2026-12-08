@@ -1,24 +1,3 @@
-Berikut **full YAML V6** yang sudah menggabungkan semua perbaikan:
-
-- `ubuntu-22.04`
-- `liblz4-tool` → `lz4`
-- `libxml2` → `libxml2-utils`
-- BakaSU + SUSFS 2.4.0
-- Mode **BakaSU SuSFS Inline Hook**
-- Tidak pakai `ksu_input_hook`
-- Hook wajib termasuk `ksu_handle_vfs_fstat`
-- Signature benar: `ksu_handle_vfs_fstat(fd, &stat->size)`
-- Ada step dump `inline_hook_check.mk` dari GitHub Actions supaya mudah debug kalau masih ada hook lain
-
-Simpan sebagai:
-
-```text
-.github/workflows/compile.yml
-```
-
----
-
-```yaml
 name: Compile Kernel V6 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0)
 
 on:
@@ -1488,12 +1467,3 @@ jobs:
           echo "4. Install ZIP → swipe" >> $GITHUB_STEP_SUMMARY
           echo "5. Reboot System" >> $GITHUB_STEP_SUMMARY
           echo "6. Install manager BakaSU/KernelSU yang kompatibel" >> $GITHUB_STEP_SUMMARY
-```
-
-Kalau setelah pakai YAML ini masih muncul pesan:
-
-```text
-You lost ksu_handle_xxx hook in your kernel
-```
-
-maka step **Dump BakaSU inline hook checker** sudah akan otomatis menampilkan daftar lengkap hook yang dicek BakaSU di log GitHub Actions, jadi tinggal tambahkan hook tersebut tanpa trial-and-error lagi.
