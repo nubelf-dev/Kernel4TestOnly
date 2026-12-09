@@ -307,6 +307,7 @@ jobs:
           import re
           from pathlib import Path
 
+          # 1. Global Header Injector ke semua file terkait SUSFS/KSU
           susfs_files = [
               "fs/readdir.c", "fs/compat.c", "fs/stat.c", "fs/statfs.c", "fs/namei.c",
               "fs/namespace.c", "fs/proc_namespace.c", "fs/proc/task_mmu.c", "fs/proc/cmdline.c",
@@ -325,6 +326,7 @@ jobs:
                   "#include <linux/susfs.h>",
                   "#include <linux/susfs_def.h>",
                   "#include <linux/ksu_hook.h>",
+                  "#include <linux/sched.h>",
               ]
               to_add = [h for h in required if h not in txt]
               if not to_add: continue
@@ -341,7 +343,7 @@ jobs:
                       lines.insert(0, h)
               p.write_text("\n".join(lines) + "\n")
 
-          # Fix readdir.c
+          # 2. Fix fs/readdir.c
           p_readdir = Path("fs/readdir.c")
           if p_readdir.exists():
               txt = p_readdir.read_text()
@@ -356,7 +358,7 @@ jobs:
               p_readdir.write_text(txt)
               print("[OK] Fixed fs/readdir.c local inode declarations")
 
-          # Fix compat.c
+          # 3. Fix fs/compat.c
           p_compat = Path("fs/compat.c")
           if p_compat.exists():
               txt = p_compat.read_text()
@@ -371,7 +373,8 @@ jobs:
               p_compat.write_text(txt)
               print("[OK] Fixed fs/compat.c local inode declarations")
 
-          # Hooks
+          # 4. Injeksi Hook BakaSU dengan Pelindung Userspace (current->mm check)
+          # A. fs/exec.c (execveat dieksekusi untuk menyiapkan /init)
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
@@ -382,19 +385,21 @@ jobs:
               txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
           p.write_text(txt)
 
+          # B. fs/open.c (DILINDUNGI: Mencegah crash faccessat pada /init)
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
+          # C. fs/stat.c (DILINDUNGI: Mencegah crash stat pada early boot)
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
               txt = re.sub(
                   r'(\berror\s*=\s*vfs_fstatat\s*\(\s*dfd\s*,\s*filename\s*,\s*&stat\s*,\s*flag\s*\)\s*;)',
-                  r'#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t\1',
+                  r'#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t\1',
                   txt
               )
           if "ksu_handle_vfs_fstat" not in txt:
@@ -406,6 +411,7 @@ jobs:
                   txt = pattern2.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
+          # D. drivers/input/input.c
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
@@ -413,28 +419,31 @@ jobs:
               txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n', txt, count=1)
           p.write_text(txt)
 
+          # E. fs/read_write.c (DILINDUNGI)
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*read\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*f\.file\s*\)\s*\{)', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\2', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
+          # F. kernel/sys.c (DILINDUNGI)
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*setresuid\b[^{]*\{[\s\S]*?)(\n\s*kruid\s*=\s*make_kuid\b)', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\2', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
+          # G. kernel/reboot.c (DILINDUNGI)
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*!ns_capable\b)', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\2', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
-          print("[OK] All 8 BakaSU SuSFS inline hooks injected safely")
+          print("[OK] All BakaSU hooks safely injected with Userspace (current->mm) guards")
           PYEOF
 
       # ================================================================
