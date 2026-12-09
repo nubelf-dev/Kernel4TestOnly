@@ -1,4 +1,4 @@
-name: Compile Kernel V10 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0, hook mode selectable)
+name: "Compile Kernel V10 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0, hook mode selectable)"
 
 on:
   workflow_dispatch:
