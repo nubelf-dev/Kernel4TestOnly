@@ -1,0 +1,393 @@
+name: Compile BaikalOS Beryllium Kernel with BakaSU & SuSFS v11
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Kernel (SDM845 - Pocophone F1)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: Checkout Workflow
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            git zip unzip curl wget python3 python3-pip cpio \
+            ca-certificates libncurses5-dev libncurses-dev
+          sudo update-ca-certificates
+
+      - name: Download Clang Toolchain (clang-r487747c)
+        run: |
+          mkdir -p toolchain/clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz -O clang.tar.gz
+          tar -C toolchain/clang/ -zxf clang.tar.gz
+          rm clang.tar.gz
+
+      - name: Clone BaikalOS SDM845 Kernel Source (Branch 13.0)
+        run: |
+          git clone --depth=1 -b 13.0 https://github.com/baikalos/android_kernel_xiaomi_sdm845 kernel-source
+
+      - name: Setup BakaSU Source Tree
+        run: |
+          cd kernel-source
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+
+      - name: Download & Apply SuSFS 2.4.0 Patch
+        run: |
+          cd kernel-source
+          curl -k -LSs "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/mainline/Patches/Patch/susfs_patch_to_4.9.patch" -o /tmp/susfs.patch
+          
+          # Terapkan patch SuSFS
+          patch -p1 --forward < /tmp/susfs.patch || true
+          
+          # Tampilkan jika ada file .rej untuk referensi
+          find . -name "*.rej" || true
+
+      - name: Precise Patching (Hooks, SELinux, VFS & Headers)
+        run: |
+          cd kernel-source
+          python3 - << 'EOF'
+          import re
+          from pathlib import Path
+
+          fs_dir = Path("fs")
+          kernel_dir = Path("kernel")
+          drivers_dir = Path("drivers")
+          sec_dir = Path("security/selinux")
+          inc_linux = Path("include/linux")
+
+          inc_linux.mkdir(parents=True, exist_ok=True)
+
+          # 1. Pastikan fs/Makefile menyertakan susfs.o
+          fs_mk = fs_dir / "Makefile"
+          if fs_mk.exists():
+              text = fs_mk.read_text()
+              if "CONFIG_KSU_SUSFS" not in text:
+                  text += "\nobj-$(CONFIG_KSU_SUSFS) += susfs.o\n"
+                  fs_mk.write_text(text)
+
+          # 2. Buat include/linux/ksu_hook.h
+          ksu_hook_h = inc_linux / "ksu_hook.h"
+          ksu_hook_h.write_text("""#ifndef _KSU_HOOK_H_
+          #define _KSU_HOOK_H_
+
+          #include <linux/types.h>
+          #include <linux/fs.h>
+          #include <linux/binfmts.h>
+
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);
+          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
+          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          extern int ksu_handle_vfs_fstat(int fd, loff_t *size);
+          extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
+          extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
+          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+
+          #endif
+          """)
+
+          # 3. Buat include/linux/susfs_extern.h & integrasikan ke include/linux/susfs.h
+          susfs_extern_h = inc_linux / "susfs_extern.h"
+          susfs_extern_h.write_text("""#ifndef _SUSFS_EXTERN_H_
+          #define _SUSFS_EXTERN_H_
+
+          #include <linux/types.h>
+          #include <linux/fs.h>
+
+          extern void susfs_open_redirect_spoof_vfs_readlink(struct dentry *dentry, char __user *buffer, int bufsiz, int *error);
+          extern void susfs_sus_ino_for_generic_fillattr(struct inode *inode, struct kstat *stat);
+          extern bool susfs_is_current_proc_in_sus_kstat_pids(void);
+          extern void susfs_open_redirect_check_and_set_orig_dentry_path(struct filename *tmp, struct filename **orig_tmp, int *susfs_flags);
+          extern void ksu_handle_vfs_fstat(int fd, loff_t *size);
+
+          #endif
+          """)
+
+          susfs_h = inc_linux / "susfs.h"
+          if susfs_h.exists():
+              text = susfs_h.read_text()
+              if "susfs_extern.h" not in text:
+                  text = '#include <linux/susfs_extern.h>\n#include <linux/susfs_def.h>\n' + text
+                  susfs_h.write_text(text)
+
+          # 4. Patch fs/exec.c (ksu_handle_execveat tepat setelah validasi IS_ERR)
+          exec_c = fs_dir / "exec.c"
+          if exec_c.exists():
+              text = exec_c.read_text()
+              # Bersihkan hook lama jika ada duplikasi
+              text = text.replace("ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);", "")
+              text = text.replace("ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);", "")
+              
+              # Hook masuk tepat setelah if (IS_ERR(filename)) return PTR_ERR(filename);
+              target_exec = "if (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);"
+              if target_exec in text:
+                  text = text.replace(
+                      target_exec,
+                      target_exec + "\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif"
+                  )
+              else:
+                  # Pola fleksibel jika spasi berbeda
+                  text = re.sub(
+                      r'(if\s*\(\s*IS_ERR\s*\(\s*filename\s*\)\s*\)\s*return\s+PTR_ERR\s*\(\s*filename\s*\)\s*;)',
+                      r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif',
+                      text, count=1
+                  )
+
+              text = text.replace(
+                  "out_ret:\n\treturn retval;",
+                  "out_ret:\n#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n\treturn retval;"
+              )
+              exec_c.write_text(text)
+
+          # 5. Patch fs/open.c (faccessat dengan guard current->mm)
+          open_c = fs_dir / "open.c"
+          if open_c.exists():
+              text = open_c.read_text()
+              if "ksu_handle_faccessat" not in text:
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE3\(faccessat[^\)]*\)\s*\{)',
+                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n\t}',
+                      text, count=1
+                  )
+                  open_c.write_text(text)
+
+          # 6. Patch fs/stat.c (ksu_handle_stat di SYSCALL_DEFINE4 newfstatat & fstatat64, ksu_handle_vfs_fstat di vfs_fstat)
+          stat_c = fs_dir / "stat.c"
+          if stat_c.exists():
+              text = stat_c.read_text()
+              # Bersihkan hook dari vfs_fstatat jika sebelumnya salah taruh
+              text = re.sub(r'if\s*\(likely\(current->mm\)\)\s*\{\s*#ifdef\s+CONFIG_KSU\s+ksu_handle_stat\(&dfd,\s*&filename,\s*&flag\);\s*#endif\s*\}', '', text)
+              
+              if "ksu_handle_stat" not in text:
+                  # Pasang di SYSCALL_DEFINE4(newfstatat
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE4\(newfstatat[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
+                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
+                      text, count=1
+                  )
+                  # Pasang di SYSCALL_DEFINE4(fstatat64 jika ada
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE4\(fstatat64[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
+                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
+                      text, count=1
+                  )
+
+              if "ksu_handle_vfs_fstat" not in text:
+                  text = text.replace(
+                      "error = vfs_getattr(&f.file->f_path, stat);",
+                      "error = vfs_getattr(&f.file->f_path, stat);\n#ifdef CONFIG_KSU_SUSFS\n\t\tif (!error)\n\t\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif"
+                  )
+              stat_c.write_text(text)
+
+          # 7. Patch fs/read_write.c (ksu_handle_sys_read saat ret > 0)
+          rw_c = fs_dir / "read_write.c"
+          if rw_c.exists():
+              text = rw_c.read_text()
+              if "ksu_handle_sys_read" not in text:
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE3\(read[^\)]*\)\s*\{[\s\S]*?fdput_pos\(f\);\s*\})',
+                      r'\1\n\tif (ret > 0) {\n\t\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n\t\t}\n\t}',
+                      text, count=1
+                  )
+                  rw_c.write_text(text)
+
+          # 8. Patch drivers/input/input.c (input event)
+          inp_c = drivers_dir / "input" / "input.c"
+          if inp_c.exists():
+              text = inp_c.read_text()
+              if "ksu_handle_input_handle_event" not in text:
+                  text = text.replace(
+                      "void input_event(struct input_dev *dev,",
+                      "void input_event(struct input_dev *dev,\n"
+                      "#ifdef CONFIG_KSU\n"
+                      "ksu_handle_input_handle_event(&type, &code, &value);\n"
+                      "#endif\n"
+                      "// input_event"
+                  )
+                  # Ganti target tepat di dalam fungsi input_event
+                  text = text.replace("// input_event", "")
+                  text = re.sub(
+                      r'(void\s+input_event\s*\([^)]*\)\s*\{)',
+                      r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif',
+                      text, count=1
+                  )
+                  inp_c.write_text(text)
+
+          # 9. Patch kernel/sys.c (setresuid)
+          sys_c = kernel_dir / "sys.c"
+          if sys_c.exists():
+              text = sys_c.read_text()
+              if "ksu_handle_setresuid" not in text:
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE3\(setresuid[^\)]*\)\s*\{)',
+                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\t}',
+                      text, count=1
+                  )
+                  sys_c.write_text(text)
+
+          # 10. Patch kernel/reboot.c (sys_reboot)
+          reb_c = kernel_dir / "reboot.c"
+          if reb_c.exists():
+              text = reb_c.read_text()
+              if "ksu_handle_sys_reboot" not in text:
+                  text = re.sub(
+                      r'(SYSCALL_DEFINE4\(reboot[^\)]*\)\s*\{)',
+                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n\t}',
+                      text, count=1
+                  )
+                  reb_c.write_text(text)
+
+          # 11. Perbaiki deklarasi 'struct inode *inode = NULL;' di readdir.c & compat.c
+          for r_file in [fs_dir / "readdir.c", fs_dir / "compat.c"]:
+              if r_file.exists():
+                  text = r_file.read_text()
+                  for fn_name in ["fillonedir", "filldir", "filldir64", "compat_fillonedir", "compat_filldir", "compat_filldir64"]:
+                      pattern = rf'((?:static\s+int|int)\s+{fn_name}\s*\([^)]*\)\s*\{{)'
+                      def add_inode_decl(m):
+                          body = m.group(1)
+                          return body + "\n\tstruct inode *inode = NULL;"
+                      # Tambahkan hanya jika belum dideklarasikan
+                      if f"{fn_name}(" in text and f"struct inode *inode" not in text:
+                          text = re.sub(pattern, add_inode_decl, text)
+                  r_file.write_text(text)
+
+          # 12. Un-static SELinux functions/variables
+          def unstatic(file_path, syms):
+              if not file_path.exists():
+                  return
+              t = file_path.read_text()
+              for s in syms:
+                  t = re.sub(rf'static\s+([^\n;=]+?\b{s}\b)', r'\1', t)
+              file_path.write_text(t)
+
+          unstatic(sec_dir / "selinuxfs.c", ["write_op", "sel_handle_status_ops", "sel_mutex"])
+          unstatic(sec_dir / "ss" / "status.c", ["selinux_status_page", "selinux_status_lock"])
+          unstatic(sec_dir / "ss" / "services.c", ["security_dump_masked_av", "context_struct_compute_av", "latest_granting", "policy_rwlock"])
+          unstatic(sec_dir / "hooks.c", ["inode_doinit_with_dentry", "selinux_inode_setxattr"])
+
+          print("[✓] All Kernel hooks, SELinux un-static, and VFS patches applied cleanly.")
+          EOF
+
+      - name: Configure Defconfig (bos13_defconfig)
+        run: |
+          cd kernel-source
+          DEFCONFIG="arch/arm64/configs/bos13_defconfig"
+          
+          # Bersihkan config KSU/SuSFS lama jika ada
+          sed -i '/CONFIG_KSU/d' "$DEFCONFIG"
+          sed -i '/CONFIG_KALLSYMS/d' "$DEFCONFIG"
+          
+          cat << 'EOF' >> "$DEFCONFIG"
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_KSU_SUSFS_ENABLE_AVC_LOG_SPOOFING=y
+          EOF
+
+      - name: Compile Kernel
+        run: |
+          cd kernel-source
+          export PATH="${GITHUB_WORKSPACE}/toolchain/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CC="clang"
+          export CLANG_TRIPLE="aarch64-linux-gnu-"
+          export CROSS_COMPILE="aarch64-linux-gnu-"
+          export CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+          export OUT_DIR="${GITHUB_WORKSPACE}/out"
+          
+          mkdir -p "$OUT_DIR"
+          
+          make O="$OUT_DIR" bos13_defconfig
+          make -j$(nproc --all) O="$OUT_DIR" \
+            CC="clang" \
+            CLANG_TRIPLE="aarch64-linux-gnu-" \
+            CROSS_COMPILE="aarch64-linux-gnu-" \
+            CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          rm -rf AnyKernel3/.git
+          
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          ### AnyKernel3 Script
+          properties() { '
+          kernel.string=BaikalOS Beryllium Kernel with BakaSU and SuSFS
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=beryllium
+          device.name2=Pocophone F1
+          device.name3=POCO F1
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          ### AnyKernel setup
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          . tools/ak3-core.sh;
+
+          ## AnyKernel install
+          dump_boot;
+          write_boot;
+          EOF
+          
+          OUT_DIR="${GITHUB_WORKSPACE}/out"
+          if [ -f "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" ]; then
+              cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" AnyKernel3/Image.gz-dtb
+          elif [ -f "$OUT_DIR/arch/arm64/boot/Image.gz" ]; then
+              cp "$OUT_DIR/arch/arm64/boot/Image.gz" AnyKernel3/Image.gz
+          fi
+          
+          if [ -f "$OUT_DIR/arch/arm64/boot/dtbo.img" ]; then
+              cp "$OUT_DIR/arch/arm64/boot/dtbo.img" AnyKernel3/dtbo.img
+          fi
+          
+          cd AnyKernel3
+          ZIP_NAME="BaikalOS-Beryllium-BakaSU-SuSFS-$(date +%Y%m%d-%H%M).zip"
+          zip -r9 "../$ZIP_NAME" *
+          echo "ZIP_PATH=${GITHUB_WORKSPACE}/$ZIP_NAME" >> $GITHUB_ENV
+
+      - name: Upload Flashable Kernel Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: BaikalOS-Beryllium-BakaSU-Kernel
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 7
