@@ -298,9 +298,9 @@ jobs:
           PYEOF
 
       # ================================================================
-      # 8. Inject BakaSU Hooks (Anti-PAN Crash & Clean Placement)
+      # 8. Inject BakaSU Hooks (Safe Uaccess & UID Filter)
       # ================================================================
-      - name: "Inject BakaSU Manual Hooks & Fix readdir/compat"
+      - name: "Inject BakaSU Manual Hooks & Fix Uaccess"
         run: |
           cd ${{ env.KERNEL_DIR }}
           python3 <<'PYEOF'
@@ -327,6 +327,8 @@ jobs:
                   "#include <linux/susfs_def.h>",
                   "#include <linux/ksu_hook.h>",
                   "#include <linux/sched.h>",
+                  "#include <linux/cred.h>",
+                  "#include <linux/uaccess.h>",
               ]
               to_add = [h for h in required if h not in txt]
               if not to_add: continue
@@ -358,18 +360,66 @@ jobs:
                               txt = txt[:func_start] + "\n\tstruct inode *inode = NULL;" + txt[func_start:]
                   p_file.write_text(txt)
 
-          # 3. Patch sucompat.c agar UID < 1000 (PID 1 init) tidak terkena intercept/PAN exception
+          # 3. Perbaiki fungsi uaccess di BakaSU (Mencegah Hardware PAN Crash)
+          for f in Path(".").glob("**/*.[ch]"):
+              try:
+                  text = f.read_text(errors='ignore')
+              except Exception:
+                  continue
+              modified = False
+              if "ksu_strncpy_from_user_nofault" in text:
+                  text = re.sub(
+                      r'static\s+inline\s+long\s+ksu_strncpy_from_user_nofault\s*\([^)]*\)\s*\{[\s\S]*?\}',
+                      '''static inline long ksu_strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr, long count)
+{
+\tif (unlikely(!unsafe_addr))
+\t\treturn -EFAULT;
+\tif (!access_ok(VERIFY_READ, unsafe_addr, 1))
+\t\treturn -EFAULT;
+\tmm_segment_t old_fs = get_fs();
+\tset_fs(USER_DS);
+\tlong ret = strncpy_from_user(dst, unsafe_addr, count);
+\tset_fs(old_fs);
+\treturn ret;
+}''',
+                      text
+                  )
+                  modified = True
+              if "ksu_copy_from_user_nofault" in text:
+                  text = re.sub(
+                      r'static\s+inline\s+long\s+ksu_copy_from_user_nofault\s*\([^)]*\)\s*\{[\s\S]*?\}',
+                      '''static inline long ksu_copy_from_user_nofault(void *dst, const void __user *src, size_t size)
+{
+\tif (unlikely(!src))
+\t\treturn -EFAULT;
+\tif (!access_ok(VERIFY_READ, src, size))
+\t\treturn -EFAULT;
+\tmm_segment_t old_fs = get_fs();
+\tset_fs(USER_DS);
+\tunsigned long ret = copy_from_user(dst, src, size);
+\tset_fs(old_fs);
+\treturn ret ? -EFAULT : 0;
+}''',
+                      text
+                  )
+                  modified = True
+              if modified:
+                  f.write_text(text)
+                  print(f"[OK] Patched safe uaccess routines in {f}")
+
+          # 4. Patch sucompat.c agar UID 1..9999 (Android System Services) TIDAK dicegat
           for su_file in Path(".").glob("**/sucompat.c"):
               text = su_file.read_text()
               if "bool ksu_is_compat" in text:
                   text = re.sub(
                       r'(bool\s+ksu_is_compat\s*\([^)]*\)\s*\{)',
-                      r'\1\n\tif (current_uid().val < 1000)\n\t\treturn false;',
+                      r'\1\n\tuid_t uid = current_uid().val;\n\tif (uid > 0 && uid < 10000 && uid != 2000)\n\t\treturn false;',
                       text
                   )
                   su_file.write_text(text)
+                  print(f"[OK] Patched ksu_is_compat UID filter in {su_file}")
 
-          # 4. Injeksi Hook BakaSU dengan Guard Userspace & UID >= 1000
+          # 5. Injeksi Hook BakaSU VFS & Syscalls
 
           # A. fs/exec.c (Dipasang tepat setelah validasi IS_ERR)
           p = Path("fs/exec.c")
@@ -392,26 +442,26 @@ jobs:
               )
           p.write_text(txt)
 
-          # B. fs/open.c (DILINDUNGI: Guard UID >= 1000 & current->mm agar init tidak panic)
+          # B. fs/open.c (DILINDUNGI: Hanya intercept root/shell/apps)
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b[^{]*\{)', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm) && current_uid().val >= 1000)\n\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n\t}\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # C. fs/stat.c (DILINDUNGI: Hook dipasang di newfstatat & fstatat64)
+          # C. fs/stat.c (DILINDUNGI: newfstatat / fstatat64 & vfs_fstat)
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
               txt = re.sub(
                   r'(SYSCALL_DEFINE4\(newfstatat[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
-                  r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm) && current_uid().val >= 1000)\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif',
+                  r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_stat(&dfd, &filename, &flag);\n\t}\n#endif',
                   txt, count=1
               )
               txt = re.sub(
                   r'(SYSCALL_DEFINE4\(fstatat64[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
-                  r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm) && current_uid().val >= 1000)\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif',
+                  r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_stat(&dfd, &filename, &flag);\n\t}\n#endif',
                   txt, count=1
               )
 
@@ -430,12 +480,12 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # E. fs/read_write.c (DILINDUNGI: ret > 0 & UID >= 1000)
+          # E. fs/read_write.c (DILINDUNGI)
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*read\b[^{]*\{[\s\S]*?fdput_pos\(f\);\s*\})', re.MULTILINE)
-              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (ret > 0 && likely(current->mm) && current_uid().val >= 1000)\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif', txt, count=1)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (ret > 0 && likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_sys_read(fd, &buf, &count);\n\t}\n#endif', txt, count=1)
           p.write_text(txt)
 
           # F. kernel/sys.c (DILINDUNGI)
@@ -454,7 +504,7 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif', txt, count=1)
           p.write_text(txt)
 
-          print("[OK] All BakaSU hooks safely injected with PAN and Userspace protections.")
+          print("[OK] Successfully injected all safe hooks and uaccess patches.")
           PYEOF
 
       # ================================================================
