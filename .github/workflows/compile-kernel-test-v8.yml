@@ -107,7 +107,7 @@ jobs:
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ github.event.inputs.bakasu_branch || 'main' }}/kernel/setup.sh" | bash
 
       # ================================================================
-      # 5. Apply SUSFS 2.4.0 Patch
+      # 5. Apply SUSFS 2.4.0 Patch & Ensure fs/Makefile Registration
       # ================================================================
       - name: Apply SUSFS patch
         run: |
@@ -115,13 +115,20 @@ jobs:
           curl -fsSL "${{ github.event.inputs.susfs_patch_url }}" -o susfs.patch
           git apply --reject --whitespace=fix susfs.patch || true
 
+          # Pastikan susfs.o terdaftar di fs/Makefile agar dikompilasi
+          if ! grep -q "susfs.o" fs/Makefile; then
+            echo "" >> fs/Makefile
+            echo "obj-\$(CONFIG_KSU_SUSFS) += susfs.o" >> fs/Makefile
+            echo "[OK] Explicitly added obj-\$(CONFIG_KSU_SUSFS) += susfs.o to fs/Makefile"
+          fi
+
       # ================================================================
       # 6. Generate Header linux/ksu_hook.h & susfs_extern.h
       # ================================================================
       - name: "Generate Header Files"
         run: |
           cd ${{ env.KERNEL_DIR }}
-          # 1. Buat include/linux/ksu_hook.h
+          # 1. Header ksu_hook.h
           cat > include/linux/ksu_hook.h <<'EOF'
           /* Auto-generated ksu_hook.h for BakaSU + SuSFS (Linux 4.9) */
           #ifndef __KSU_HOOK_H
@@ -144,7 +151,7 @@ jobs:
           #endif
           EOF
 
-          # 2. Buat include/linux/susfs_extern.h
+          # 2. Header susfs_extern.h
           python3 <<'PYEOF'
           import re
           from pathlib import Path
@@ -248,7 +255,6 @@ jobs:
           header.append('#endif')
           Path("include/linux/susfs_extern.h").write_text('\n'.join(header) + '\n')
 
-          # Sambungkan susfs_extern.h ke include/linux/susfs.h
           p_susfs_h = Path("include/linux/susfs.h")
           if p_susfs_h.exists():
               content = p_susfs_h.read_text()
@@ -301,7 +307,6 @@ jobs:
           import re
           from pathlib import Path
 
-          # 1. Global Header Injector ke semua file terkait SUSFS/KSU
           susfs_files = [
               "fs/readdir.c", "fs/compat.c", "fs/stat.c", "fs/statfs.c", "fs/namei.c",
               "fs/namespace.c", "fs/proc_namespace.c", "fs/proc/task_mmu.c", "fs/proc/cmdline.c",
@@ -336,7 +341,7 @@ jobs:
                       lines.insert(0, h)
               p.write_text("\n".join(lines) + "\n")
 
-          # 2. Fix fs/readdir.c (Pastikan struct inode *inode dideklarasikan di awal fungsi)
+          # Fix readdir.c
           p_readdir = Path("fs/readdir.c")
           if p_readdir.exists():
               txt = p_readdir.read_text()
@@ -351,7 +356,7 @@ jobs:
               p_readdir.write_text(txt)
               print("[OK] Fixed fs/readdir.c local inode declarations")
 
-          # 3. Fix fs/compat.c (Pastikan struct inode *inode dideklarasikan di awal fungsi compat)
+          # Fix compat.c
           p_compat = Path("fs/compat.c")
           if p_compat.exists():
               txt = p_compat.read_text()
@@ -366,8 +371,7 @@ jobs:
               p_compat.write_text(txt)
               print("[OK] Fixed fs/compat.c local inode declarations")
 
-          # 4. Injeksi Hook BakaSU Presisi
-          # A. fs/exec.c
+          # Hooks
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
@@ -378,7 +382,6 @@ jobs:
               txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
           p.write_text(txt)
 
-          # B. fs/open.c
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
@@ -386,7 +389,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
-          # C. fs/stat.c
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
@@ -404,7 +406,6 @@ jobs:
                   txt = pattern2.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
-          # D. drivers/input/input.c
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
@@ -412,7 +413,6 @@ jobs:
               txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n', txt, count=1)
           p.write_text(txt)
 
-          # E. fs/read_write.c
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
@@ -420,7 +420,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
-          # F. kernel/sys.c
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
@@ -428,7 +427,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\2', txt, count=1)
           p.write_text(txt)
 
-          # G. kernel/reboot.c
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
