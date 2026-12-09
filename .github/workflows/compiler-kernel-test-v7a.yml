@@ -145,6 +145,128 @@ jobs:
           echo "[OK] include/linux/ksu_hook.h created"
           
       # ================================================================
+      # 6b. Generate include/linux/susfs_extern.h & wire into susfs.h
+      # ================================================================
+      - name: "Generate SUSFS Extern Header"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          python3 <<'PYEOF'
+          import re
+          from pathlib import Path
+          import glob
+
+          source_files = []
+          for pattern in ["fs/susfs.c", "fs/susfs_*.c", "include/linux/susfs.h", "include/linux/susfs_def.h"]:
+              for f in glob.glob(pattern):
+                  source_files.append(Path(f))
+
+          static_keys_true = set()
+          static_keys_false = set()
+          srcu_structs = set()
+          funcs = {}
+
+          RETTYPE_PAT = r'(?:struct\s+\w+|bool|void|int|long|u8|u16|u32|u64|s32|s64|char|loff_t|uid_t|kuid_t|size_t|ssize_t|unsigned(?:\s+\w+)?)'
+          FUNC_DEF_PATTERN = re.compile(
+              r'^(?!\s*//|\s*\*|\s*/\*)'
+              r'(?:__\w+\s+)?(?:inline\s+)?'
+              r'(' + RETTYPE_PAT + r'\s*\**\s*)'
+              r'(susfs_\w+)\s*\(([^)]*)\)\s*\{',
+              re.MULTILINE
+          )
+
+          for f in source_files:
+              try:
+                  text = f.read_text(errors='replace')
+              except Exception:
+                  continue
+              for name in re.findall(r'DEFINE_STATIC_KEY_TRUE\s*\(\s*(\w+)\s*\)', text):
+                  static_keys_true.add(name)
+              for name in re.findall(r'DEFINE_STATIC_KEY_FALSE\s*\(\s*(\w+)\s*\)', text):
+                  static_keys_false.add(name)
+              for name in re.findall(r'DEFINE_SRCU\s*\(\s*(\w+)\s*\)', text):
+                  srcu_structs.add(name)
+              for m in FUNC_DEF_PATTERN.finditer(text):
+                  rettype = re.sub(r'\s+', ' ', m.group(1).strip())
+                  name = m.group(2)
+                  params = m.group(3).strip()
+                  start = max(0, m.start() - 100)
+                  preamble = text[start:m.start()]
+                  last_newline = preamble.rfind('\n')
+                  same_line = preamble[last_newline:] if last_newline >= 0 else preamble
+                  if re.search(r'\bstatic\b', same_line):
+                      continue
+                  funcs[name] = (rettype, params)
+
+          # Fallback eksplisit untuk fungsi penting SUSFS
+          fallbacks = {
+              'susfs_open_redirect_spoof_vfs_readlink': ('int', 'struct inode *inode, char __user *buf, int bufsiz'),
+              'susfs_open_redirect_spoof_do_proc_readlink': ('int', 'struct path *path, char __user *buffer, int bufsiz'),
+              'susfs_open_redirect_spoof_do_sys_openat': ('int', 'int dfd, const char __user *filename, int flags, umode_t mode'),
+              'susfs_open_redirect_spoof_show_map_vma_srcu': ('void', 'struct vm_area_struct *vma'),
+              'susfs_sus_kstat_spoof_generic_fillattr': ('void', 'struct inode *inode, struct kstat *stat, u32 sus_result_mask'),
+              'susfs_sus_kstat_spoof_inotify_fdinfo': ('void', 'struct inode *inode, struct seq_file *m'),
+              'susfs_sus_kstat_spoof_proc_fd_seq_show': ('void', 'struct file *file, struct seq_file *m'),
+              'susfs_sus_kstat_spoof_show_map_vma': ('void', 'struct vm_area_struct *vma, struct seq_file *m'),
+              'susfs_sus_kstat_spoof_vfs_statfs': ('void', 'struct dentry *dentry, struct kstatfs *buf'),
+              'susfs_is_current_app_uid': ('bool', 'void'),
+              'susfs_is_current_ksu_domain': ('bool', 'void'),
+              'susfs_is_inode_sus_kstat': ('bool', 'struct inode *inode, bool *is_fuse'),
+              'susfs_is_inode_sus_path': ('bool', 'struct inode *inode'),
+              'susfs_spoof_cmdline_or_bootconfig': ('void', 'struct seq_file *m'),
+              'susfs_spoof_uname': ('void', 'struct new_utsname *name'),
+              'susfs_try_umount': ('void', 'uid_t target_uid'),
+          }
+          for fname, sig in fallbacks.items():
+              if fname not in funcs:
+                  funcs[fname] = sig
+
+          header = [
+              '/* Auto-generated SUSFS extern header */',
+              '#ifndef __SUSFS_EXTERN_H',
+              '#define __SUSFS_EXTERN_H',
+              '#include <linux/types.h>',
+              '#include <linux/jump_label.h>',
+              '#include <linux/srcu.h>',
+              '/* Forward declarations */',
+              'struct inode;', 'struct kstat;', 'struct kstatfs;', 'struct path;',
+              'struct dentry;', 'struct file;', 'struct filename;', 'struct vfsmount;',
+              'struct super_block;', 'struct mount;', 'struct seq_file;',
+              'struct task_struct;', 'struct vm_area_struct;', 'struct mm_struct;',
+              'struct pt_regs;', 'struct linux_binprm;', 'struct new_utsname;',
+              'struct srcu_struct;',
+              '',
+              '/* Static keys */',
+          ]
+          for name in sorted(static_keys_true):
+              header.append(f'extern struct static_key_true {name};')
+          for name in sorted(static_keys_false):
+              header.append(f'extern struct static_key_false {name};')
+          if srcu_structs:
+              header.append('')
+              header.append('/* SRCU structs */')
+              for name in sorted(srcu_structs):
+                  header.append(f'extern struct srcu_struct {name};')
+          header.append('')
+          header.append('/* Functions */')
+          for name in sorted(funcs.keys()):
+              rettype, params = funcs[name]
+              header.append(f'extern {rettype} {name}({params});')
+          header.append('')
+          header.append('#endif')
+          Path("include/linux/susfs_extern.h").write_text('\n'.join(header) + '\n')
+          print(f"[OK] Generated susfs_extern.h: {len(funcs)} functions")
+
+          # Sambungkan susfs_extern.h ke include/linux/susfs.h
+          p_susfs_h = Path("include/linux/susfs.h")
+          if p_susfs_h.exists():
+              content = p_susfs_h.read_text()
+              if "#include <linux/susfs_extern.h>" not in content:
+                  content += "\n#include <linux/susfs_extern.h>\n"
+                  p_susfs_h.write_text(content)
+                  print("[OK] Linked susfs_extern.h into include/linux/susfs.h")
+          PYEOF
+      
+      # ================================================================
       # 7. Apply SELinux Un-Static Symbols for Linux 4.9
       # ================================================================
       - name: "Apply SELinux Un-static"
@@ -185,7 +307,7 @@ jobs:
           PYEOF
 
       # ================================================================
-      # 8. Inject Official BakaSU SuSFS Inline Hooks & Header Fixes
+      # 8. Inject Official BakaSU SuSFS Inline Hooks & Safe Headers
       # ================================================================
       - name: "Inject BakaSU Manual Hooks"
         run: |
@@ -194,7 +316,6 @@ jobs:
           import re
           from pathlib import Path
 
-          # Helper untuk menambahkan header KSU & SUSFS dengan aman
           def inject_headers(file_path):
               p = Path(file_path)
               if not p.exists(): return
@@ -202,24 +323,24 @@ jobs:
               lines = txt.splitlines()
               
               required = [
-                  "#include <linux/ksu_hook.h>",
                   "#include <linux/susfs.h>",
                   "#include <linux/susfs_def.h>",
+                  "#include <linux/ksu_hook.h>",
               ]
               to_add = [h for h in required if h not in txt]
               if not to_add:
                   return
               
-              insert_idx = -1
+              last_include_idx = -1
               for i, line in enumerate(lines):
                   if line.strip().startswith("#include"):
-                      insert_idx = i
-                      break
-              if insert_idx != -1:
-                  for h in reversed(to_add):
-                      lines.insert(insert_idx + 1, h)
+                      last_include_idx = i
+              if last_include_idx != -1:
+                  for h in to_add:
+                      lines.insert(last_include_idx + 1, h)
+                      last_include_idx += 1
               else:
-                  for h in reversed(to_add):
+                  for h in to_add:
                       lines.insert(0, h)
               p.write_text("\n".join(lines) + "\n")
 
@@ -228,7 +349,6 @@ jobs:
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
-              # Sisipkan tepat sebelum if (IS_ERR(filename)) agar setelah variabel lokal
               pattern = re.compile(r'(\n\s*)(if\s*\(\s*IS_ERR\s*\(\s*filename\s*\)\s*\))', re.MULTILINE)
               txt = pattern.sub(r'\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\1\2', txt, count=1)
           if "ksu_handle_post_execveat" not in txt:
@@ -236,7 +356,7 @@ jobs:
               txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
           p.write_text(txt)
           assert "ksu_handle_execveat" in txt, "Failed to hook ksu_handle_execveat in fs/exec.c"
-          print("[OK] fs/exec.c hooked without C99 warning")
+          print("[OK] fs/exec.c hooked")
 
           # 2. fs/open.c
           inject_headers("fs/open.c")
@@ -249,7 +369,7 @@ jobs:
           assert "ksu_handle_faccessat" in txt, "Failed to hook ksu_handle_faccessat in fs/open.c"
           print("[OK] fs/open.c hooked")
 
-          # 3. fs/stat.c (stat + vfs_fstat + SUSFS headers)
+          # 3. fs/stat.c
           inject_headers("fs/stat.c")
           p = Path("fs/stat.c")
           txt = p.read_text()
@@ -269,7 +389,7 @@ jobs:
           p.write_text(txt)
           assert "ksu_handle_stat" in txt, "Failed to hook ksu_handle_stat in fs/stat.c"
           assert "ksu_handle_vfs_fstat" in txt, "Failed to hook ksu_handle_vfs_fstat in fs/stat.c"
-          print("[OK] fs/stat.c hooked (headers + ksu_handle_stat + ksu_handle_vfs_fstat)")
+          print("[OK] fs/stat.c hooked")
 
           # 4. drivers/input/input.c
           inject_headers("drivers/input/input.c")
