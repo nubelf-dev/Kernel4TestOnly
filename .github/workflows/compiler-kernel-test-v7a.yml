@@ -122,14 +122,12 @@ jobs:
         run: |
           cd ${{ env.KERNEL_DIR }}
           cat > include/linux/ksu_hook.h <<'EOF'
-          /* Auto-generated ksu_hook.h for BakaSU (Linux 4.9) */
+          /* Auto-generated ksu_hook.h for BakaSU + SuSFS (Linux 4.9) */
           #ifndef __KSU_HOOK_H
           #define __KSU_HOOK_H
           #include <linux/types.h>
           #include <linux/fs.h>
 
-          struct stat;
-          struct stat64;
           struct filename;
 
           extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
@@ -137,8 +135,6 @@ jobs:
           extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
           extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
           extern int ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);
-          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
-          extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
           extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
           extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
           extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
@@ -195,20 +191,23 @@ jobs:
         run: |
           cd ${{ env.KERNEL_DIR }}
           python3 <<'PYEOF'
+          import re
           from pathlib import Path
 
           def add_header(file_path):
               p = Path(file_path)
               if not p.exists(): return
-              lines = p.read_text().splitlines()
-              if any("#include <linux/ksu_hook.h>" in line for line in lines):
+              txt = p.read_text()
+              if "#include <linux/ksu_hook.h>" in txt:
                   return
-              last_include_idx = -1
+              lines = txt.splitlines()
+              insert_idx = -1
               for i, line in enumerate(lines):
                   if line.strip().startswith("#include"):
-                      last_include_idx = i
-              if last_include_idx != -1:
-                  lines.insert(last_include_idx + 1, "#include <linux/ksu_hook.h>")
+                      insert_idx = i
+                      break
+              if insert_idx != -1:
+                  lines.insert(insert_idx + 1, "#include <linux/ksu_hook.h>")
               else:
                   lines.insert(0, "#include <linux/ksu_hook.h>")
               p.write_text("\n".join(lines) + "\n")
@@ -218,100 +217,91 @@ jobs:
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
-              target = "int do_execveat_common(int fd, struct filename *filename,"
-              if target in txt:
-                  idx = txt.find("{", txt.find(target)) + 1
-                  txt = txt[:idx] + "\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);" + txt[idx:]
-              post_target = "out_ret:"
-              if post_target in txt:
-                  idx = txt.find(post_target) + len(post_target)
-                  txt = txt[:idx] + "\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);" + txt[idx:]
-              p.write_text(txt)
-              print("[OK] fs/exec.c hooked")
+              pattern = re.compile(r'(int\s+do_execveat_common\s*\([^{]+\{\s*\n)', re.MULTILINE)
+              txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n', txt, count=1)
+          if "ksu_handle_post_execveat" not in txt:
+              pattern_post = re.compile(r'(out_ret:\s*\n)', re.MULTILINE)
+              txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_execveat" in txt, "Failed to hook ksu_handle_execveat in fs/exec.c"
+          print("[OK] fs/exec.c hooked")
 
           # 2. fs/open.c
           add_header("fs/open.c")
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
-              target = "if (mode & ~S_IRWXO)"
-              if target in txt:
-                  txt = txt.replace(target, "ksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n\tif (mode & ~S_IRWXO)", 1)
-              p.write_text(txt)
-              print("[OK] fs/open.c hooked")
+              pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', re.MULTILINE)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_faccessat" in txt, "Failed to hook ksu_handle_faccessat in fs/open.c"
+          print("[OK] fs/open.c hooked")
 
-          # 3. fs/stat.c
+          # 3. fs/stat.c (stat + vfs_fstat)
           add_header("fs/stat.c")
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
-              txt = txt.replace(
-                  "error = vfs_fstatat(dfd, filename, &stat, flag);",
-                  "ksu_handle_stat(&dfd, &filename, &flag);\n\terror = vfs_fstatat(dfd, filename, &stat, flag);"
+              txt = re.sub(
+                  r'(\berror\s*=\s*vfs_fstatat\s*\(\s*dfd\s*,\s*filename\s*,\s*&stat\s*,\s*flag\s*\)\s*;)',
+                  r'#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t\1',
+                  txt
               )
           if "ksu_handle_vfs_fstat" not in txt:
-              target = "error = vfs_getattr(&file->f_path, stat);"
-              if target in txt:
-                  txt = txt.replace(target, target + "\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);", 1)
+              pattern = re.compile(r'(int\s+vfs_fstat\s*\([^)]*\)\s*\{[\s\S]*?)(\n\s*fdput\(f\);)', re.MULTILINE)
+              if pattern.search(txt):
+                  txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\2', txt, count=1)
               else:
-                  target2 = "error = vfs_getattr(path, stat);"
-                  if target2 in txt:
-                      txt = txt.replace(target2, target2 + "\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);", 1)
-          if "ksu_handle_newfstat_ret" not in txt:
-              target = "error = cp_new_stat(&stat, statbuf);"
-              if target in txt:
-                  txt = txt.replace(target, target + "\n\tksu_handle_newfstat_ret(&fd, &statbuf);", 1)
-          if "ksu_handle_fstat64_ret" not in txt:
-              target = "error = cp_new_stat64(&stat, statbuf);"
-              if target in txt:
-                  txt = txt.replace(target, target + "\n\tksu_handle_fstat64_ret(&fd, &statbuf);", 1)
+                  pattern2 = re.compile(r'(int\s+vfs_fstat\s*\([^)]*\)\s*\{[\s\S]*?)(\n\s*return\s+error;\s*\n\})', re.MULTILINE)
+                  txt = pattern2.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          print("[OK] fs/stat.c hooked")
+          assert "ksu_handle_stat" in txt, "Failed to hook ksu_handle_stat in fs/stat.c"
+          assert "ksu_handle_vfs_fstat" in txt, "Failed to hook ksu_handle_vfs_fstat in fs/stat.c"
+          print("[OK] fs/stat.c hooked (stat + vfs_fstat)")
 
           # 4. drivers/input/input.c
           add_header("drivers/input/input.c")
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
-              target = "void input_event(struct input_dev *dev,"
-              if target in txt:
-                  idx = txt.find("{", txt.find(target)) + 1
-                  txt = txt[:idx] + "\n\tksu_handle_input_handle_event(&type, &code, &value);" + txt[idx:]
-              p.write_text(txt)
-              print("[OK] drivers/input/input.c hooked")
+              pattern = re.compile(r'(void\s+input_event\s*\([^)]*\)\s*\{[\s\S]*?\n\s*unsigned\s+long\s+flags;\s*\n)', re.MULTILINE)
+              txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_input_handle_event" in txt, "Failed to hook ksu_handle_input_handle_event in drivers/input/input.c"
+          print("[OK] drivers/input/input.c hooked")
 
           # 5. fs/read_write.c
           add_header("fs/read_write.c")
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
-              target = "if (f.file) {"
-              if target in txt:
-                  txt = txt.replace(target, "ksu_handle_sys_read(fd, &buf, &count);\n\tif (f.file) {", 1)
-              p.write_text(txt)
-              print("[OK] fs/read_write.c hooked")
+              pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*read\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*f\.file\s*\)\s*\{)', re.MULTILINE)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\2', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_sys_read" in txt, "Failed to hook ksu_handle_sys_read in fs/read_write.c"
+          print("[OK] fs/read_write.c hooked")
 
           # 6. kernel/sys.c
           add_header("kernel/sys.c")
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
-              target = "kruid = make_kuid(ns, ruid);"
-              if target in txt:
-                  txt = txt.replace(target, "(void)ksu_handle_setresuid(ruid, euid, suid);\n\tkruid = make_kuid(ns, ruid);", 1)
-              p.write_text(txt)
-              print("[OK] kernel/sys.c hooked")
+              pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*setresuid\b[^{]*\{[\s\S]*?)(\n\s*kruid\s*=\s*make_kuid\b)', re.MULTILINE)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\2', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_setresuid" in txt, "Failed to hook ksu_handle_setresuid in kernel/sys.c"
+          print("[OK] kernel/sys.c hooked")
 
           # 7. kernel/reboot.c
           add_header("kernel/reboot.c")
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
-              target = "if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))"
-              if target in txt:
-                  txt = txt.replace(target, "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n\tif (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))", 1)
-              p.write_text(txt)
-              print("[OK] kernel/reboot.c hooked")
+              pattern = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*!ns_capable\b)', re.MULTILINE)
+              txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\2', txt, count=1)
+          p.write_text(txt)
+          assert "ksu_handle_sys_reboot" in txt, "Failed to hook ksu_handle_sys_reboot in kernel/reboot.c"
+          print("[OK] kernel/reboot.c hooked")
           PYEOF
 
       # ================================================================
