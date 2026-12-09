@@ -34,7 +34,7 @@ jobs:
       - name: Download Clang Toolchain (clang-r487747c)
         run: |
           mkdir -p toolchain/clang
-          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz -O clang.tar.gz
+          wget -q https://github.com/Nerfonly/compiler-release/releases/download/clang-toolchain/clang-r487747c.tar.gz -O clang.tar.gz
           tar -C toolchain/clang/ -zxf clang.tar.gz
           rm clang.tar.gz
 
@@ -55,10 +55,9 @@ jobs:
           # Terapkan patch SuSFS
           patch -p1 --forward < /tmp/susfs.patch || true
           
-          # Tampilkan jika ada file .rej untuk referensi
           find . -name "*.rej" || true
 
-      - name: Precise Patching (Hooks, SELinux, VFS & Headers)
+      - name: Precise Patching (Hooks, SELinux, VFS, Sucompat & Headers)
         run: |
           cd kernel-source
           python3 - << 'EOF'
@@ -127,15 +126,24 @@ jobs:
                   text = '#include <linux/susfs_extern.h>\n#include <linux/susfs_def.h>\n' + text
                   susfs_h.write_text(text)
 
-          # 4. Patch fs/exec.c (ksu_handle_execveat tepat setelah validasi IS_ERR)
+          # 4. Patch BakaSU sucompat.c (Guard ksu_is_compat agar TIDAK menyentuh UID < 1000 / init)
+          for su_file in Path(".").glob("**/sucompat.c"):
+              text = su_file.read_text()
+              if "bool ksu_is_compat" in text or "ksu_is_compat(" in text:
+                  text = re.sub(
+                      r'(bool\s+ksu_is_compat\s*\([^)]*\)\s*\{)',
+                      r'\1\n\tif (current_uid().val < 1000)\n\t\treturn false;',
+                      text
+                  )
+                  su_file.write_text(text)
+
+          # 5. Patch fs/exec.c (ksu_handle_execveat tepat setelah validasi IS_ERR)
           exec_c = fs_dir / "exec.c"
           if exec_c.exists():
               text = exec_c.read_text()
-              # Bersihkan hook lama jika ada duplikasi
               text = text.replace("ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);", "")
               text = text.replace("ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);", "")
               
-              # Hook masuk tepat setelah if (IS_ERR(filename)) return PTR_ERR(filename);
               target_exec = "if (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);"
               if target_exec in text:
                   text = text.replace(
@@ -143,7 +151,6 @@ jobs:
                       target_exec + "\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif"
                   )
               else:
-                  # Pola fleksibel jika spasi berbeda
                   text = re.sub(
                       r'(if\s*\(\s*IS_ERR\s*\(\s*filename\s*\)\s*\)\s*return\s+PTR_ERR\s*\(\s*filename\s*\)\s*;)',
                       r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif',
@@ -156,36 +163,33 @@ jobs:
               )
               exec_c.write_text(text)
 
-          # 5. Patch fs/open.c (faccessat dengan guard current->mm)
+          # 6. Patch fs/open.c (faccessat dengan guard UID >= 1000 & current->mm)
           open_c = fs_dir / "open.c"
           if open_c.exists():
               text = open_c.read_text()
               if "ksu_handle_faccessat" not in text:
                   text = re.sub(
                       r'(SYSCALL_DEFINE3\(faccessat[^\)]*\)\s*\{)',
-                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n\t}',
+                      r'\1\n\tif (likely(current->mm) && current_uid().val >= 1000) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n\t}',
                       text, count=1
                   )
                   open_c.write_text(text)
 
-          # 6. Patch fs/stat.c (ksu_handle_stat di SYSCALL_DEFINE4 newfstatat & fstatat64, ksu_handle_vfs_fstat di vfs_fstat)
+          # 7. Patch fs/stat.c (ksu_handle_stat di SYSCALL_DEFINE4 dengan guard UID >= 1000)
           stat_c = fs_dir / "stat.c"
           if stat_c.exists():
               text = stat_c.read_text()
-              # Bersihkan hook dari vfs_fstatat jika sebelumnya salah taruh
-              text = re.sub(r'if\s*\(likely\(current->mm\)\)\s*\{\s*#ifdef\s+CONFIG_KSU\s+ksu_handle_stat\(&dfd,\s*&filename,\s*&flag\);\s*#endif\s*\}', '', text)
+              text = re.sub(r'if\s*\(likely\(current->mm\)[^)]*\)\s*\{\s*#ifdef\s+CONFIG_KSU\s+ksu_handle_stat\(&dfd,\s*&filename,\s*&flag\);\s*#endif\s*\}', '', text)
               
               if "ksu_handle_stat" not in text:
-                  # Pasang di SYSCALL_DEFINE4(newfstatat
                   text = re.sub(
                       r'(SYSCALL_DEFINE4\(newfstatat[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
-                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
+                      r'\1\n\tif (likely(current->mm) && current_uid().val >= 1000) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
                       text, count=1
                   )
-                  # Pasang di SYSCALL_DEFINE4(fstatat64 jika ada
                   text = re.sub(
                       r'(SYSCALL_DEFINE4\(fstatat64[^\)]*\)\s*\{[^}]*?int\s+error\s*;)',
-                      r'\1\n\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
+                      r'\1\n\tif (likely(current->mm) && current_uid().val >= 1000) {\n#ifdef CONFIG_KSU\n\t\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\t}',
                       text, count=1
                   )
 
@@ -196,33 +200,23 @@ jobs:
                   )
               stat_c.write_text(text)
 
-          # 7. Patch fs/read_write.c (ksu_handle_sys_read saat ret > 0)
+          # 8. Patch fs/read_write.c (ksu_handle_sys_read saat ret > 0 & UID >= 1000)
           rw_c = fs_dir / "read_write.c"
           if rw_c.exists():
               text = rw_c.read_text()
               if "ksu_handle_sys_read" not in text:
                   text = re.sub(
                       r'(SYSCALL_DEFINE3\(read[^\)]*\)\s*\{[\s\S]*?fdput_pos\(f\);\s*\})',
-                      r'\1\n\tif (ret > 0) {\n\t\tif (likely(current->mm)) {\n#ifdef CONFIG_KSU\n\t\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n\t\t}\n\t}',
+                      r'\1\n\tif (ret > 0) {\n\t\tif (likely(current->mm) && current_uid().val >= 1000) {\n#ifdef CONFIG_KSU\n\t\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n\t\t}\n\t}',
                       text, count=1
                   )
                   rw_c.write_text(text)
 
-          # 8. Patch drivers/input/input.c (input event)
+          # 9. Patch drivers/input/input.c (input event)
           inp_c = drivers_dir / "input" / "input.c"
           if inp_c.exists():
               text = inp_c.read_text()
               if "ksu_handle_input_handle_event" not in text:
-                  text = text.replace(
-                      "void input_event(struct input_dev *dev,",
-                      "void input_event(struct input_dev *dev,\n"
-                      "#ifdef CONFIG_KSU\n"
-                      "ksu_handle_input_handle_event(&type, &code, &value);\n"
-                      "#endif\n"
-                      "// input_event"
-                  )
-                  # Ganti target tepat di dalam fungsi input_event
-                  text = text.replace("// input_event", "")
                   text = re.sub(
                       r'(void\s+input_event\s*\([^)]*\)\s*\{)',
                       r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif',
@@ -230,7 +224,7 @@ jobs:
                   )
                   inp_c.write_text(text)
 
-          # 9. Patch kernel/sys.c (setresuid)
+          # 10. Patch kernel/sys.c (setresuid)
           sys_c = kernel_dir / "sys.c"
           if sys_c.exists():
               text = sys_c.read_text()
@@ -242,7 +236,7 @@ jobs:
                   )
                   sys_c.write_text(text)
 
-          # 10. Patch kernel/reboot.c (sys_reboot)
+          # 11. Patch kernel/reboot.c (sys_reboot)
           reb_c = kernel_dir / "reboot.c"
           if reb_c.exists():
               text = reb_c.read_text()
@@ -254,7 +248,7 @@ jobs:
                   )
                   reb_c.write_text(text)
 
-          # 11. Perbaiki deklarasi 'struct inode *inode = NULL;' di readdir.c & compat.c
+          # 12. Perbaiki deklarasi 'struct inode *inode = NULL;' di readdir.c & compat.c
           for r_file in [fs_dir / "readdir.c", fs_dir / "compat.c"]:
               if r_file.exists():
                   text = r_file.read_text()
@@ -263,12 +257,11 @@ jobs:
                       def add_inode_decl(m):
                           body = m.group(1)
                           return body + "\n\tstruct inode *inode = NULL;"
-                      # Tambahkan hanya jika belum dideklarasikan
-                      if f"{fn_name}(" in text and f"struct inode *inode" not in text:
+                      if f"{fn_name}(" in text and "struct inode *inode" not in text:
                           text = re.sub(pattern, add_inode_decl, text)
                   r_file.write_text(text)
 
-          # 12. Un-static SELinux functions/variables
+          # 13. Un-static SELinux functions/variables
           def unstatic(file_path, syms):
               if not file_path.exists():
                   return
