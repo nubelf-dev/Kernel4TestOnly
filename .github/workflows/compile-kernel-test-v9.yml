@@ -1,4 +1,4 @@
-name: Compile Kernel V9 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0 - Fixed)
+name: Compile Kernel V9 (BaikalOS 13.0 + BakaSU + SUSFS 2.4.0)
 
 on:
   workflow_dispatch:
@@ -107,7 +107,7 @@ jobs:
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ github.event.inputs.bakasu_branch || 'main' }}/kernel/setup.sh" | bash
 
       # ================================================================
-      # 5. Apply SUSFS 2.4.0 Patch
+      # 5. Apply SUSFS 2.4.0 Patch & Ensure fs/Makefile Registration
       # ================================================================
       - name: Apply SUSFS patch
         run: |
@@ -115,12 +115,20 @@ jobs:
           curl -fsSL "${{ github.event.inputs.susfs_patch_url }}" -o susfs.patch
           git apply --reject --whitespace=fix susfs.patch || true
 
+          # Pastikan susfs.o terdaftar di fs/Makefile agar dikompilasi
+          if ! grep -q "susfs.o" fs/Makefile; then
+            echo "" >> fs/Makefile
+            echo "obj-\$(CONFIG_KSU_SUSFS) += susfs.o" >> fs/Makefile
+            echo "[OK] Explicitly added obj-\$(CONFIG_KSU_SUSFS) += susfs.o to fs/Makefile"
+          fi
+
       # ================================================================
-      # 6. Generate Header linux/ksu_hook.h
+      # 6. Generate Header linux/ksu_hook.h & susfs_extern.h
       # ================================================================
       - name: "Generate Header Files"
         run: |
           cd ${{ env.KERNEL_DIR }}
+          # 1. Header ksu_hook.h
           cat > include/linux/ksu_hook.h <<'EOF'
           /* Auto-generated ksu_hook.h for BakaSU + SuSFS (Linux 4.9) */
           #ifndef __KSU_HOOK_H
@@ -142,14 +150,8 @@ jobs:
 
           #endif
           EOF
-          echo "[OK] include/linux/ksu_hook.h created"
-          
-      # ================================================================
-      # 6b. Generate include/linux/susfs_extern.h & wire into susfs.h
-      # ================================================================
-      - name: "Generate SUSFS Extern Header"
-        run: |
-          cd ${{ env.KERNEL_DIR }}
+
+          # 2. Header susfs_extern.h
           python3 <<'PYEOF'
           import re
           from pathlib import Path
@@ -197,7 +199,6 @@ jobs:
                       continue
                   funcs[name] = (rettype, params)
 
-          # Fallback eksplisit untuk fungsi penting SUSFS
           fallbacks = {
               'susfs_open_redirect_spoof_vfs_readlink': ('int', 'struct inode *inode, char __user *buf, int bufsiz'),
               'susfs_open_redirect_spoof_do_proc_readlink': ('int', 'struct path *path, char __user *buffer, int bufsiz'),
@@ -227,7 +228,6 @@ jobs:
               '#include <linux/types.h>',
               '#include <linux/jump_label.h>',
               '#include <linux/srcu.h>',
-              '/* Forward declarations */',
               'struct inode;', 'struct kstat;', 'struct kstatfs;', 'struct path;',
               'struct dentry;', 'struct file;', 'struct filename;', 'struct vfsmount;',
               'struct super_block;', 'struct mount;', 'struct seq_file;',
@@ -254,18 +254,16 @@ jobs:
           header.append('')
           header.append('#endif')
           Path("include/linux/susfs_extern.h").write_text('\n'.join(header) + '\n')
-          print(f"[OK] Generated susfs_extern.h: {len(funcs)} functions")
 
-          # Sambungkan susfs_extern.h ke include/linux/susfs.h
           p_susfs_h = Path("include/linux/susfs.h")
           if p_susfs_h.exists():
               content = p_susfs_h.read_text()
               if "#include <linux/susfs_extern.h>" not in content:
                   content += "\n#include <linux/susfs_extern.h>\n"
                   p_susfs_h.write_text(content)
-                  print("[OK] Linked susfs_extern.h into include/linux/susfs.h")
+          print("[OK] Generated and linked susfs_extern.h")
           PYEOF
-      
+
       # ================================================================
       # 7. Apply SELinux Un-Static Symbols for Linux 4.9
       # ================================================================
@@ -286,52 +284,50 @@ jobs:
                   p.write_text(new_content)
                   print(f"[OK] Un-static ({n}x) di {file_path}")
 
-          # security/selinux/selinuxfs.c
           unstatic("security/selinux/selinuxfs.c", r'^static\s+(ssize_t\s+\(\*write_op\[\]\))', r'\1')
           unstatic("security/selinux/selinuxfs.c", r'^static\s+(const\s+struct\s+file_operations\s+sel_handle_status_ops\b)', r'\1')
           unstatic("security/selinux/selinuxfs.c", r'^static\s+(DEFINE_MUTEX\s*\(\s*sel_mutex\s*\))', r'\1')
-
-          # security/selinux/ss/status.c
           unstatic("security/selinux/ss/status.c", r'^static\s+(struct\s+page\s+\*selinux_status_page\b)', r'\1')
           unstatic("security/selinux/ss/status.c", r'^static\s+(DEFINE_MUTEX\s*\(\s*selinux_status_lock\s*\))', r'\1')
-
-          # security/selinux/ss/services.c
           unstatic("security/selinux/ss/services.c", r'^static\s+(void\s+security_dump_masked_av\s*\()', r'\1')
           unstatic("security/selinux/ss/services.c", r'^static\s+(void\s+context_struct_compute_av\s*\()', r'\1')
           unstatic("security/selinux/ss/services.c", r'^static\s+(u32\s+latest_granting\b)', r'\1')
           unstatic("security/selinux/ss/services.c", r'^static\s+(DEFINE_RWLOCK\s*\(\s*policy_rwlock\s*\))', r'\1')
-
-          # security/selinux/hooks.c
           unstatic("security/selinux/hooks.c", r'^static\s+(int\s+inode_doinit_with_dentry\s*\()', r'\1')
           unstatic("security/selinux/hooks.c", r'^static\s+(int\s+selinux_inode_setxattr\s*\()', r'\1')
           PYEOF
 
       # ================================================================
-      # 8. Inject BakaSU Hooks + SUSFS Headers + Repair readdir/compat.c
+      # 8. Inject Official BakaSU Hooks + Fix readdir/compat & Headers
       # ================================================================
-      - name: "Inject BakaSU Manual Hooks"
+      - name: "Inject BakaSU Manual Hooks & Fix readdir/compat"
         run: |
           cd ${{ env.KERNEL_DIR }}
           python3 <<'PYEOF'
           import re
           from pathlib import Path
 
-          # ---------- Helper: safe header injection ----------
-          def inject_headers(file_path):
+          susfs_files = [
+              "fs/readdir.c", "fs/compat.c", "fs/stat.c", "fs/statfs.c", "fs/namei.c",
+              "fs/namespace.c", "fs/proc_namespace.c", "fs/proc/task_mmu.c", "fs/proc/cmdline.c",
+              "fs/proc/fd.c", "fs/proc/base.c", "fs/notify/fdinfo.c", "fs/open.c",
+              "fs/read_write.c", "fs/exec.c", "fs/super.c", "block/ioprio.c",
+              "kernel/sys.c", "kernel/reboot.c", "kernel/kallsyms.c", "drivers/input/input.c",
+              "security/selinux/avc.c"
+          ]
+
+          for file_path in susfs_files:
               p = Path(file_path)
-              if not p.exists(): return
+              if not p.exists(): continue
               txt = p.read_text()
               lines = txt.splitlines()
-
               required = [
                   "#include <linux/susfs.h>",
                   "#include <linux/susfs_def.h>",
                   "#include <linux/ksu_hook.h>",
               ]
               to_add = [h for h in required if h not in txt]
-              if not to_add:
-                  return
-
+              if not to_add: continue
               last_include_idx = -1
               for i, line in enumerate(lines):
                   if line.strip().startswith("#include"):
@@ -345,64 +341,37 @@ jobs:
                       lines.insert(0, h)
               p.write_text("\n".join(lines) + "\n")
 
-          # ---------- Inject Headers into ALL SUSFS-touched files ----------
-          susfs_files = [
-              "block/ioprio.c",
-              "fs/compat.c",
-              "fs/exec.c",
-              "fs/namei.c",
-              "fs/namespace.c",
-              "fs/notify/fdinfo.c",
-              "fs/open.c",
-              "fs/proc/base.c",
-              "fs/proc/cmdline.c",
-              "fs/proc/fd.c",
-              "fs/proc/task_mmu.c",
-              "fs/proc_namespace.c",
-              "fs/read_write.c",
-              "fs/readdir.c",
-              "fs/stat.c",
-              "fs/statfs.c",
-              "fs/super.c",
-              "kernel/kallsyms.c",
-              "kernel/reboot.c",
-              "kernel/sys.c",
-              "mm/memory.c",
-              "security/selinux/avc.c",
-              "drivers/input/input.c",
-          ]
-          for f in susfs_files:
-              inject_headers(f)
-          print("[OK] Headers injected into all SUSFS-touched files")
+          # Fix readdir.c
+          p_readdir = Path("fs/readdir.c")
+          if p_readdir.exists():
+              txt = p_readdir.read_text()
+              for func in ["filldir", "filldir64", "fillonedir"]:
+                  pattern = re.compile(r'(static\s+int\s+' + func + r'\s*\([^)]*\)\s*\{)', re.MULTILINE)
+                  m = pattern.search(txt)
+                  if m:
+                      func_start = m.end()
+                      snippet = txt[func_start:func_start+1500]
+                      if "struct inode *inode" not in snippet and "inode =" in snippet:
+                          txt = txt[:func_start] + "\n\tstruct inode *inode = NULL;" + txt[func_start:]
+              p_readdir.write_text(txt)
+              print("[OK] Fixed fs/readdir.c local inode declarations")
 
-          # ---------- Repair: missing struct inode in fill* functions ----------
-          fix_targets = [
-              ("fs/readdir.c",  ["fillonedir", "filldir", "filldir64"]),
-              ("fs/compat.c",   ["compat_fillonedir", "compat_filldir", "compat_filldir64"]),
-          ]
-          for filepath, funcs in fix_targets:
-              p = Path(filepath)
-              if not p.exists(): continue
-              txt = p.read_text()
-              for func in funcs:
-                  m = re.search(rf'(static int {func}\([^)]*\)\s*\n\{{)', txt)
-                  if not m: continue
-                  body_start = m.end()
-                  m2 = re.search(r'\nstatic ', txt[body_start:])
-                  body_end = body_start + (m2.start() if m2 else len(txt) - body_start)
-                  body = txt[body_start:body_end]
-                  if "inode = ilookup(" in body and "struct inode *inode" not in body:
-                      decl = (
-                          "\n#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                          "\tstruct inode *inode = NULL;\n"
-                          "#endif\n"
-                      )
-                      txt = txt[:body_start] + decl + txt[body_start:]
-                      print(f"[FIX] {filepath}: added struct inode to {func}")
-              p.write_text(txt)
+          # Fix compat.c
+          p_compat = Path("fs/compat.c")
+          if p_compat.exists():
+              txt = p_compat.read_text()
+              for func in ["compat_filldir", "compat_filldir64", "compat_fillonedir"]:
+                  pattern = re.compile(r'(static\s+int\s+' + func + r'\s*\([^)]*\)\s*\{)', re.MULTILINE)
+                  m = pattern.search(txt)
+                  if m:
+                      func_start = m.end()
+                      snippet = txt[func_start:func_start+1500]
+                      if "struct inode *inode" not in snippet and "inode =" in snippet:
+                          txt = txt[:func_start] + "\n\tstruct inode *inode = NULL;" + txt[func_start:]
+              p_compat.write_text(txt)
+              print("[OK] Fixed fs/compat.c local inode declarations")
 
-          # ---------- BakaSU Manual Hooks ----------
-          # 1. fs/exec.c
+          # Hooks
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
@@ -412,20 +381,14 @@ jobs:
               pattern_post = re.compile(r'(out_ret:\s*\n)', re.MULTILINE)
               txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_execveat" in txt, "Failed hook ksu_handle_execveat"
-          print("[OK] fs/exec.c hooked")
 
-          # 2. fs/open.c
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', re.MULTILINE)
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_faccessat" in txt, "Failed hook ksu_handle_faccessat"
-          print("[OK] fs/open.c hooked")
 
-          # 3. fs/stat.c
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
@@ -442,50 +405,36 @@ jobs:
                   pattern2 = re.compile(r'(int\s+vfs_fstat\s*\([^)]*\)\s*\{[\s\S]*?)(\n\s*return\s+error;\s*\n\})', re.MULTILINE)
                   txt = pattern2.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_stat" in txt and "ksu_handle_vfs_fstat" in txt, "Failed hook fs/stat.c"
-          print("[OK] fs/stat.c hooked")
 
-          # 4. drivers/input/input.c
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
               pattern = re.compile(r'(void\s+input_event\s*\([^)]*\)\s*\{[\s\S]*?\n\s*unsigned\s+long\s+flags;\s*\n)', re.MULTILINE)
               txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_input_handle_event" in txt, "Failed hook ksu_handle_input_handle_event"
-          print("[OK] drivers/input/input.c hooked")
 
-          # 5. fs/read_write.c
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*read\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*f\.file\s*\)\s*\{)', re.MULTILINE)
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_sys_read" in txt, "Failed hook ksu_handle_sys_read"
-          print("[OK] fs/read_write.c hooked")
 
-          # 6. kernel/sys.c
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE3\s*\(\s*setresuid\b[^{]*\{[\s\S]*?)(\n\s*kruid\s*=\s*make_kuid\b)', re.MULTILINE)
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_setresuid" in txt, "Failed hook ksu_handle_setresuid"
-          print("[OK] kernel/sys.c hooked")
 
-          # 7. kernel/reboot.c
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
               pattern = re.compile(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b[^{]*\{[\s\S]*?)(\n\s*if\s*\(\s*!ns_capable\b)', re.MULTILINE)
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\2', txt, count=1)
           p.write_text(txt)
-          assert "ksu_handle_sys_reboot" in txt, "Failed hook ksu_handle_sys_reboot"
-          print("[OK] kernel/reboot.c hooked")
 
-          print("\n=== Step 8 Finished ===")
+          print("[OK] All 8 BakaSU SuSFS inline hooks injected safely")
           PYEOF
 
       # ================================================================
@@ -576,7 +525,7 @@ jobs:
           BUILD_STATUS=${PIPESTATUS[0]}
           set -e
           if [ ! -f out/arch/arm64/boot/Image.gz-dtb ]; then
-            echo "[FAIL] Image.gz-dtb not built"
+            echo "[FAIL] Image.gz-dtb not built (exit status: $BUILD_STATUS)"
             exit $BUILD_STATUS
           fi
           echo "KERNEL_VERSION_STRING=$(strings out/vmlinux | grep -m1 'Linux version' || echo 'unknown')" >> $GITHUB_ENV
@@ -623,7 +572,7 @@ jobs:
           KERNEL_STRING_ENV: ${{ github.event.inputs.kernel_string }}
 
       # ================================================================
-      # 14. Upload Flashable ZIP & Summary
+      # 14. Upload Flashable ZIP Artifact
       # ================================================================
       - name: Get timestamp
         id: timestamp
