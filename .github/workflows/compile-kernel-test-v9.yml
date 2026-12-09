@@ -987,8 +987,7 @@ jobs:
                 KW = r"^(config|menuconfig|choice|endchoice|menu|endmenu|comment|if|endif|source)"
                 for tg in ("KSU", "KSU_MANUAL_HOOK", "KSU_SUSFS"):
                     idx = next((i for i, l in enumerate(lines) if re.match(r"^config %s\s*$" % tg, l)), None)
-                    print("
-          #### %s ####" % tg)
+                    print("\#### %s ####" % tg)
                     if idx is None:
                         print("(blok tidak ditemukan)")
                         continue
