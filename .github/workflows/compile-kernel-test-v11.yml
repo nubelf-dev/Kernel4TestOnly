@@ -303,7 +303,7 @@ jobs:
       - name: "Inject BakaSU Manual Hooks & Fix Uaccess"
         run: |
           cd ${{ env.KERNEL_DIR }}
-          python3 <<'PYEOF'
+          python3 << 'PYEOF'
           import re
           from pathlib import Path
 
@@ -319,7 +319,8 @@ jobs:
 
           for file_path in susfs_files:
               p = Path(file_path)
-              if not p.exists(): continue
+              if not p.exists():
+                  continue
               txt = p.read_text()
               lines = txt.splitlines()
               required = [
@@ -331,7 +332,8 @@ jobs:
                   "#include <linux/uaccess.h>",
               ]
               to_add = [h for h in required if h not in txt]
-              if not to_add: continue
+              if not to_add:
+                  continue
               last_include_idx = -1
               for i, line in enumerate(lines):
                   if line.strip().startswith("#include"):
@@ -361,6 +363,36 @@ jobs:
                   p_file.write_text(txt)
 
           # 3. Perbaiki fungsi uaccess di BakaSU (Mencegah Hardware PAN Crash)
+          safe_strncpy = (
+              "static inline long ksu_strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr, long count)\n"
+              "{\n"
+              "\tif (unlikely(!unsafe_addr))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tif (!access_ok(VERIFY_READ, unsafe_addr, 1))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tmm_segment_t old_fs = get_fs();\n"
+              "\tset_fs(USER_DS);\n"
+              "\tlong ret = strncpy_from_user(dst, unsafe_addr, count);\n"
+              "\tset_fs(old_fs);\n"
+              "\treturn ret;\n"
+              "}"
+          )
+
+          safe_copy = (
+              "static inline long ksu_copy_from_user_nofault(void *dst, const void __user *src, size_t size)\n"
+              "{\n"
+              "\tif (unlikely(!src))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tif (!access_ok(VERIFY_READ, src, size))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tmm_segment_t old_fs = get_fs();\n"
+              "\tset_fs(USER_DS);\n"
+              "\tunsigned long ret = copy_from_user(dst, src, size);\n"
+              "\tset_fs(old_fs);\n"
+              "\treturn ret ? -EFAULT : 0;\n"
+              "}"
+          )
+
           for f in Path(".").glob("**/*.[ch]"):
               try:
                   text = f.read_text(errors='ignore')
@@ -370,36 +402,14 @@ jobs:
               if "ksu_strncpy_from_user_nofault" in text:
                   text = re.sub(
                       r'static\s+inline\s+long\s+ksu_strncpy_from_user_nofault\s*\([^)]*\)\s*\{[\s\S]*?\}',
-                      '''static inline long ksu_strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr, long count)
-{
-\tif (unlikely(!unsafe_addr))
-\t\treturn -EFAULT;
-\tif (!access_ok(VERIFY_READ, unsafe_addr, 1))
-\t\treturn -EFAULT;
-\tmm_segment_t old_fs = get_fs();
-\tset_fs(USER_DS);
-\tlong ret = strncpy_from_user(dst, unsafe_addr, count);
-\tset_fs(old_fs);
-\treturn ret;
-}''',
+                      safe_strncpy,
                       text
                   )
                   modified = True
               if "ksu_copy_from_user_nofault" in text:
                   text = re.sub(
                       r'static\s+inline\s+long\s+ksu_copy_from_user_nofault\s*\([^)]*\)\s*\{[\s\S]*?\}',
-                      '''static inline long ksu_copy_from_user_nofault(void *dst, const void __user *src, size_t size)
-{
-\tif (unlikely(!src))
-\t\treturn -EFAULT;
-\tif (!access_ok(VERIFY_READ, src, size))
-\t\treturn -EFAULT;
-\tmm_segment_t old_fs = get_fs();
-\tset_fs(USER_DS);
-\tunsigned long ret = copy_from_user(dst, src, size);
-\tset_fs(old_fs);
-\treturn ret ? -EFAULT : 0;
-}''',
+                      safe_copy,
                       text
                   )
                   modified = True
@@ -420,8 +430,6 @@ jobs:
                   print(f"[OK] Patched ksu_is_compat UID filter in {su_file}")
 
           # 5. Injeksi Hook BakaSU VFS & Syscalls
-
-          # A. fs/exec.c (Dipasang tepat setelah validasi IS_ERR)
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
@@ -442,7 +450,6 @@ jobs:
               )
           p.write_text(txt)
 
-          # B. fs/open.c (DILINDUNGI: Hanya intercept root/shell/apps)
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
@@ -450,7 +457,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n\t}\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # C. fs/stat.c (DILINDUNGI: newfstatat / fstatat64 & vfs_fstat)
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
@@ -472,7 +478,6 @@ jobs:
               )
           p.write_text(txt)
 
-          # D. drivers/input/input.c
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
@@ -480,7 +485,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # E. fs/read_write.c (DILINDUNGI)
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
@@ -488,7 +492,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (ret > 0 && likely(current->mm)) {\n\t\tuid_t _u = current_uid().val;\n\t\tif (_u == 0 || _u == 2000 || _u >= 10000)\n\t\t\tksu_handle_sys_read(fd, &buf, &count);\n\t}\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # F. kernel/sys.c (DILINDUNGI)
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
@@ -496,7 +499,6 @@ jobs:
               txt = pattern.sub(r'\1\n#ifdef CONFIG_KSU\n\tif (likely(current->mm))\n\t\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif', txt, count=1)
           p.write_text(txt)
 
-          # G. kernel/reboot.c (DILINDUNGI)
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
