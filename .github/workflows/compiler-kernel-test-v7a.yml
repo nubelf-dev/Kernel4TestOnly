@@ -185,7 +185,7 @@ jobs:
           PYEOF
 
       # ================================================================
-      # 8. Inject Official BakaSU SuSFS Inline Hooks
+      # 8. Inject Official BakaSU SuSFS Inline Hooks & Header Fixes
       # ================================================================
       - name: "Inject BakaSU Manual Hooks"
         run: |
@@ -194,40 +194,52 @@ jobs:
           import re
           from pathlib import Path
 
-          def add_header(file_path):
+          # Helper untuk menambahkan header KSU & SUSFS dengan aman
+          def inject_headers(file_path):
               p = Path(file_path)
               if not p.exists(): return
               txt = p.read_text()
-              if "#include <linux/ksu_hook.h>" in txt:
-                  return
               lines = txt.splitlines()
+              
+              required = [
+                  "#include <linux/ksu_hook.h>",
+                  "#include <linux/susfs.h>",
+                  "#include <linux/susfs_def.h>",
+              ]
+              to_add = [h for h in required if h not in txt]
+              if not to_add:
+                  return
+              
               insert_idx = -1
               for i, line in enumerate(lines):
                   if line.strip().startswith("#include"):
                       insert_idx = i
                       break
               if insert_idx != -1:
-                  lines.insert(insert_idx + 1, "#include <linux/ksu_hook.h>")
+                  for h in reversed(to_add):
+                      lines.insert(insert_idx + 1, h)
               else:
-                  lines.insert(0, "#include <linux/ksu_hook.h>")
+                  for h in reversed(to_add):
+                      lines.insert(0, h)
               p.write_text("\n".join(lines) + "\n")
 
           # 1. fs/exec.c
-          add_header("fs/exec.c")
+          inject_headers("fs/exec.c")
           p = Path("fs/exec.c")
           txt = p.read_text()
           if "ksu_handle_execveat" not in txt:
-              pattern = re.compile(r'(int\s+do_execveat_common\s*\([^{]+\{\s*\n)', re.MULTILINE)
-              txt = pattern.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n', txt, count=1)
+              # Sisipkan tepat sebelum if (IS_ERR(filename)) agar setelah variabel lokal
+              pattern = re.compile(r'(\n\s*)(if\s*\(\s*IS_ERR\s*\(\s*filename\s*\)\s*\))', re.MULTILINE)
+              txt = pattern.sub(r'\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\1\2', txt, count=1)
           if "ksu_handle_post_execveat" not in txt:
               pattern_post = re.compile(r'(out_ret:\s*\n)', re.MULTILINE)
               txt = pattern_post.sub(r'\1#ifdef CONFIG_KSU\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n', txt, count=1)
           p.write_text(txt)
           assert "ksu_handle_execveat" in txt, "Failed to hook ksu_handle_execveat in fs/exec.c"
-          print("[OK] fs/exec.c hooked")
+          print("[OK] fs/exec.c hooked without C99 warning")
 
           # 2. fs/open.c
-          add_header("fs/open.c")
+          inject_headers("fs/open.c")
           p = Path("fs/open.c")
           txt = p.read_text()
           if "ksu_handle_faccessat" not in txt:
@@ -237,8 +249,8 @@ jobs:
           assert "ksu_handle_faccessat" in txt, "Failed to hook ksu_handle_faccessat in fs/open.c"
           print("[OK] fs/open.c hooked")
 
-          # 3. fs/stat.c (stat + vfs_fstat)
-          add_header("fs/stat.c")
+          # 3. fs/stat.c (stat + vfs_fstat + SUSFS headers)
+          inject_headers("fs/stat.c")
           p = Path("fs/stat.c")
           txt = p.read_text()
           if "ksu_handle_stat" not in txt:
@@ -257,10 +269,10 @@ jobs:
           p.write_text(txt)
           assert "ksu_handle_stat" in txt, "Failed to hook ksu_handle_stat in fs/stat.c"
           assert "ksu_handle_vfs_fstat" in txt, "Failed to hook ksu_handle_vfs_fstat in fs/stat.c"
-          print("[OK] fs/stat.c hooked (stat + vfs_fstat)")
+          print("[OK] fs/stat.c hooked (headers + ksu_handle_stat + ksu_handle_vfs_fstat)")
 
           # 4. drivers/input/input.c
-          add_header("drivers/input/input.c")
+          inject_headers("drivers/input/input.c")
           p = Path("drivers/input/input.c")
           txt = p.read_text()
           if "ksu_handle_input_handle_event" not in txt:
@@ -271,7 +283,7 @@ jobs:
           print("[OK] drivers/input/input.c hooked")
 
           # 5. fs/read_write.c
-          add_header("fs/read_write.c")
+          inject_headers("fs/read_write.c")
           p = Path("fs/read_write.c")
           txt = p.read_text()
           if "ksu_handle_sys_read" not in txt:
@@ -282,7 +294,7 @@ jobs:
           print("[OK] fs/read_write.c hooked")
 
           # 6. kernel/sys.c
-          add_header("kernel/sys.c")
+          inject_headers("kernel/sys.c")
           p = Path("kernel/sys.c")
           txt = p.read_text()
           if "ksu_handle_setresuid" not in txt:
@@ -293,7 +305,7 @@ jobs:
           print("[OK] kernel/sys.c hooked")
 
           # 7. kernel/reboot.c
-          add_header("kernel/reboot.c")
+          inject_headers("kernel/reboot.c")
           p = Path("kernel/reboot.c")
           txt = p.read_text()
           if "ksu_handle_sys_reboot" not in txt:
