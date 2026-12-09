@@ -485,6 +485,24 @@ jobs:
           fi
           find . -name "*.orig" -delete 2>/dev/null || true
 
+      - name: "DEBUG: Inspect Rejected Hunks & Diffs"
+        run: |
+          cd ${{ env.KERNEL_DIR }}
+          echo "=== 1. ISI inline_hook_check.mk BAKASU ==="
+          cat KernelSU/kernel/tools/inline_hook_check.mk || true
+
+          echo "=== 2. GIT DIFF fs/Makefile, task_mmu.c, readdir.c, compat.c, stat.c ==="
+          git diff fs/Makefile fs/proc/task_mmu.c fs/readdir.c fs/compat.c fs/stat.c
+
+          echo "=== 3. ISI HUNK ASLI DARI susfs.patch UNTUK FILE YANG REJECT ==="
+          python3 -c '
+          text = open("susfs.patch", errors="replace").read()
+          for chunk in text.split("diff --git "):
+              if any(f in chunk[:120] for f in ["fs/Makefile", "task_mmu.c", "readdir.c", "compat.c", "fs/stat.c"]):
+                  print("diff --git " + chunk)
+          '
+          exit 1
+          
       # ================================================================
       # 10. REBUILD fs/proc/cmdline.c (SUSFS 2.4.0 + BaikalOS Spoof)
       # ================================================================
