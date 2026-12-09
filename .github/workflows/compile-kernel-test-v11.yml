@@ -375,37 +375,36 @@ jobs:
                   print(f"[OK] Patched strict ksu_is_compat in {su_file}")
 
           # 4. Patch safe uaccess untuk semua nofault routines di BakaSU
-          safe_uaccess_code = """
-static inline long ksu_safe_strncpy_from_user(char *dst, const void __user *unsafe_addr, long count)
-{
-	if (unlikely(!unsafe_addr))
-		return -EFAULT;
-	if (!access_ok(VERIFY_READ, unsafe_addr, 1))
-		return -EFAULT;
-	mm_segment_t old_fs = get_fs();
-	set_fs(USER_DS);
-	long ret = strncpy_from_user(dst, unsafe_addr, count);
-	set_fs(old_fs);
-	return ret;
-}
-
-static inline long ksu_safe_copy_from_user(void *dst, const void __user *src, size_t size)
-{
-	if (unlikely(!src))
-		return -EFAULT;
-	if (!access_ok(VERIFY_READ, src, size))
-		return -EFAULT;
-	mm_segment_t old_fs = get_fs();
-	set_fs(USER_DS);
-	unsigned long ret = copy_from_user(dst, src, size);
-	set_fs(old_fs);
-	return ret ? -EFAULT : 0;
-}
-#define strncpy_from_user_nofault ksu_safe_strncpy_from_user
-#define ksu_strncpy_from_user_nofault ksu_safe_strncpy_from_user
-#define copy_from_user_nofault ksu_safe_copy_from_user
-#define ksu_copy_from_user_nofault ksu_safe_copy_from_user
-"""
+          safe_uaccess_code = (
+              "static inline long ksu_safe_strncpy_from_user(char *dst, const void __user *unsafe_addr, long count)\n"
+              "{\n"
+              "\tif (unlikely(!unsafe_addr))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tif (!access_ok(VERIFY_READ, unsafe_addr, 1))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tmm_segment_t old_fs = get_fs();\n"
+              "\tset_fs(USER_DS);\n"
+              "\tlong ret = strncpy_from_user(dst, unsafe_addr, count);\n"
+              "\tset_fs(old_fs);\n"
+              "\treturn ret;\n"
+              "}\n"
+              "static inline long ksu_safe_copy_from_user(void *dst, const void __user *src, size_t size)\n"
+              "{\n"
+              "\tif (unlikely(!src))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tif (!access_ok(VERIFY_READ, src, size))\n"
+              "\t\treturn -EFAULT;\n"
+              "\tmm_segment_t old_fs = get_fs();\n"
+              "\tset_fs(USER_DS);\n"
+              "\tunsigned long ret = copy_from_user(dst, src, size);\n"
+              "\tset_fs(old_fs);\n"
+              "\treturn ret ? -EFAULT : 0;\n"
+              "}\n"
+              "#define strncpy_from_user_nofault ksu_safe_strncpy_from_user\n"
+              "#define ksu_strncpy_from_user_nofault ksu_safe_strncpy_from_user\n"
+              "#define copy_from_user_nofault ksu_safe_copy_from_user\n"
+              "#define ksu_copy_from_user_nofault ksu_safe_copy_from_user\n"
+          )
 
           for f in Path(".").glob("**/*.[ch]"):
               try:
